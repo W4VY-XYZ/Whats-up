@@ -84,6 +84,7 @@ export function LockScreen() {
       setNowMs(current);
       if (current >= cooldownUntilMs) {
         setCooldownUntilMs(null);
+        setErrorMessage(null);
       }
     }, 250);
     return () => window.clearInterval(interval);
@@ -151,9 +152,7 @@ export function LockScreen() {
           const until = Date.now() + result.cooldownRemainingMs;
           setCooldownUntilMs(until);
           setNowMs(Date.now());
-          setErrorMessage(
-            `Too many incorrect attempts. Try again in ${Math.ceil(result.cooldownRemainingMs / 1000)}s.`,
-          );
+          setErrorMessage(null);
         } else {
           setErrorMessage('Incorrect PIN. Please try again.');
         }

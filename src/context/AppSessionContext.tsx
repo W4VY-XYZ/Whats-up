@@ -34,6 +34,7 @@ import {
   getDeviceSettings,
   setAppMode,
   setTheme,
+  updateDeviceSettings,
 } from '../lib/settingsRepository';
 import { createClerkSupabaseClient } from '../lib/supabaseClient';
 import {
@@ -45,6 +46,7 @@ import type { AppMode, DeviceSettings } from '../types/journal';
 
 const SIGN_IN_UPGRADE_STORAGE_KEY = 'whats-up-pending-cloud-upgrade';
 const DEFAULT_SYNC_DEBOUNCE_MS = 1500;
+const DEFAULT_SIGNOUT_SYNC_TIMEOUT_MS = 3000;
 
 const REVERIFICATION_HINT = {
   clerk_error: {
@@ -102,6 +104,7 @@ export interface AppSessionContextValue {
   isSyncing: boolean;
   isClerkAvailable: boolean;
   isClerkSignedIn: boolean;
+  requiresSignIn: boolean;
   syncStatusLabel: string;
   pendingCount: number;
   pendingMigrationCount: number;
@@ -154,6 +157,7 @@ export interface AppSessionProviderProps {
     getToken: () => Promise<string | null>,
   ) => SupabaseClient | null;
   syncDebounceMs?: number;
+  signOutSyncTimeoutMs?: number;
 }
 
 export function AppSessionProvider({
@@ -162,6 +166,7 @@ export function AppSessionProvider({
   clerkAdapter = NOOP_CLERK_ADAPTER,
   supabaseClientFactory = createClerkSupabaseClient,
   syncDebounceMs = DEFAULT_SYNC_DEBOUNCE_MS,
+  signOutSyncTimeoutMs = DEFAULT_SIGNOUT_SYNC_TIMEOUT_MS,
 }: AppSessionProviderProps) {
   const [settings, setSettings] = useState<DeviceSettings>(DEFAULT_DEVICE_SETTINGS);
   const [settingsLoaded, setSettingsLoaded] = useState(false);
@@ -175,6 +180,7 @@ export function AppSessionProvider({
   const [errorCount, setErrorCount] = useState(0);
   const [pendingMigrationCount, setPendingMigrationCount] = useState(0);
   const [entriesVersion, setEntriesVersion] = useState(0);
+  const [hasBootedOfflineCloud, setHasBootedOfflineCloud] = useState(false);
 
   const clerkAdapterRef = useRef(clerkAdapter);
   clerkAdapterRef.current = clerkAdapter;
@@ -189,6 +195,7 @@ export function AppSessionProvider({
   const lastActivityAtRef = useRef<number>(Date.now());
   const isMountedRef = useRef<boolean>(true);
   const suppressedAutoCloudUserRef = useRef<string | null>(null);
+  const sessionGenerationRef = useRef<number>(0);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -277,6 +284,7 @@ export function AppSessionProvider({
           settings.lastSignedInUserId !== signedInUserId);
 
       if (shouldActivateCloud) {
+        sessionGenerationRef.current += 1;
         pendingUpgradeRef.current = false;
         writePendingUpgradeFlag(false);
         void setAppMode('cloud', signedInUserId, database).then((updated) => {
@@ -295,11 +303,22 @@ export function AppSessionProvider({
     settingsLoaded,
   ]);
 
+  // Latch offline cached cloud boot so online transitions don't regress isBooting or activeUserId
+  useEffect(() => {
+    if (settings.mode !== 'cloud' || !settings.lastSignedInUserId) {
+      setHasBootedOfflineCloud(false);
+      return;
+    }
+    if (settingsLoaded && !isOnline) {
+      setHasBootedOfflineCloud(true);
+    }
+  }, [isOnline, settings.lastSignedInUserId, settings.mode, settingsLoaded]);
+
   // Compute effective workspace & boot readiness
   const isOfflineCachedCloud =
     settings.mode === 'cloud' &&
-    !isOnline &&
-    Boolean(settings.lastSignedInUserId);
+    Boolean(settings.lastSignedInUserId) &&
+    (!isOnline || hasBootedOfflineCloud);
 
   const isBooting = !settingsLoaded
     ? true
@@ -317,7 +336,7 @@ export function AppSessionProvider({
     if (clerkAdapter.isLoaded && clerkAdapter.isSignedIn && clerkAdapter.userId) {
       return clerkAdapter.userId;
     }
-    if (!isOnline && settings.lastSignedInUserId) {
+    if (settings.lastSignedInUserId) {
       return settings.lastSignedInUserId;
     }
     return null;
@@ -325,11 +344,17 @@ export function AppSessionProvider({
     clerkAdapter.isLoaded,
     clerkAdapter.isSignedIn,
     clerkAdapter.userId,
-    isOnline,
     settings.lastSignedInUserId,
     settings.mode,
     settingsLoaded,
   ]);
+
+  const requiresSignIn =
+    settingsLoaded &&
+    settings.mode === 'cloud' &&
+    isOnline &&
+    clerkAdapter.isLoaded &&
+    !clerkAdapter.isSignedIn;
 
   const isUnlocked = settingsLoaded
     ? !settings.pinConfig?.enabled || pinUnlocked
@@ -421,7 +446,12 @@ export function AppSessionProvider({
   }, [entriesVersion, recomputeCounts]);
 
   const triggerSync = useCallback(async (): Promise<SyncResult | null> => {
-    if (settings.mode !== 'cloud' || !activeUserId || !isOnline) {
+    if (
+      settings.mode !== 'cloud' ||
+      !activeUserId ||
+      !isOnline ||
+      !clerkAdapterRef.current.isSignedIn
+    ) {
       return null;
     }
     const supabase = getSupabaseClient();
@@ -502,7 +532,12 @@ export function AppSessionProvider({
       debounceTimerRef.current = null;
     }
 
-    if (settings.mode === 'cloud' && activeUserId && isOnline) {
+    if (
+      settings.mode === 'cloud' &&
+      activeUserId &&
+      isOnline &&
+      clerkAdapterRef.current.isSignedIn
+    ) {
       debounceTimerRef.current = window.setTimeout(() => {
         debounceTimerRef.current = null;
         void triggerSync();
@@ -608,6 +643,7 @@ export function AppSessionProvider({
   }, [applySettingsUpdate, database]);
 
   const triggerSignIn = useCallback(() => {
+    sessionGenerationRef.current += 1;
     suppressedAutoCloudUserRef.current = null;
     pendingUpgradeRef.current = true;
     writePendingUpgradeFlag(true);
@@ -620,10 +656,14 @@ export function AppSessionProvider({
       debounceTimerRef.current = null;
     }
 
+    const signOutGen = ++sessionGenerationRef.current;
     const userIdToClear = activeUserId ?? settings.lastSignedInUserId;
     if (userIdToClear) {
       suppressedAutoCloudUserRef.current = userIdToClear;
     }
+
+    let inFlightSyncPromise: Promise<unknown> | null = null;
+    let syncSettled = true;
 
     if (userIdToClear && isOnline && clerkAdapterRef.current.isSignedIn) {
       const hasPending = (await database.entries.toArray()).some(
@@ -636,24 +676,74 @@ export function AppSessionProvider({
       if (hasPending) {
         const supabase = getSupabaseClient();
         if (supabase) {
+          syncSettled = false;
+          inFlightSyncPromise = runSync({
+            userId: userIdToClear,
+            supabase,
+            database,
+          }).finally(() => {
+            syncSettled = true;
+          });
+
+          let timeoutId: number | null = null;
           try {
             await Promise.race([
-              runSync({ userId: userIdToClear, supabase, database }),
+              inFlightSyncPromise,
               new Promise<void>((resolve) => {
-                window.setTimeout(resolve, 3000);
+                timeoutId = window.setTimeout(resolve, signOutSyncTimeoutMs);
               }),
             ]);
           } catch {
             // Proceed with local sign-out cleanup even if final pre-signout sync fails.
+          } finally {
+            if (timeoutId !== null) {
+              window.clearTimeout(timeoutId);
+            }
           }
         }
       }
     }
 
-    await clerkAdapterRef.current.signOut();
+    try {
+      await clerkAdapterRef.current.signOut();
+    } catch {
+      // Offline or Clerk failure must never block local sign-out cleanup.
+    }
 
     if (userIdToClear) {
       await clearUserCloudCache(userIdToClear, database);
+
+      if (inFlightSyncPromise && !syncSettled) {
+        void inFlightSyncPromise
+          .catch(() => undefined)
+          .finally(async () => {
+            if (
+              sessionGenerationRef.current !== signOutGen ||
+              !database.isOpen()
+            ) {
+              return;
+            }
+            try {
+              await clearUserCloudCache(userIdToClear, database);
+              const latestSettings = await getDeviceSettings(database);
+              if (
+                Object.prototype.hasOwnProperty.call(
+                  latestSettings.lastSyncedAt,
+                  userIdToClear,
+                )
+              ) {
+                const nextLastSyncedAt = { ...latestSettings.lastSyncedAt };
+                delete nextLastSyncedAt[userIdToClear];
+                await updateDeviceSettings(
+                  { lastSyncedAt: nextLastSyncedAt },
+                  database,
+                );
+              }
+            } catch {
+              // Ignore cleanup errors if database was closed or deleted.
+            }
+          });
+      }
     }
 
     supabaseClientRef.current = null;
@@ -662,6 +752,7 @@ export function AppSessionProvider({
     lastInitialSyncKeyRef.current = null;
     pendingUpgradeRef.current = false;
     writePendingUpgradeFlag(false);
+    setHasBootedOfflineCloud(false);
     setPendingMigrationCount(0);
     setPendingCount(0);
     setErrorCount(0);
@@ -677,6 +768,7 @@ export function AppSessionProvider({
     getSupabaseClient,
     isOnline,
     settings.lastSignedInUserId,
+    signOutSyncTimeoutMs,
   ]);
 
   const confirmMigration = useCallback(async () => {
@@ -749,9 +841,14 @@ export function AppSessionProvider({
       window.clearTimeout(debounceTimerRef.current);
       debounceTimerRef.current = null;
     }
+    sessionGenerationRef.current += 1;
     if (clerkAdapterRef.current.isSignedIn) {
       suppressedAutoCloudUserRef.current = clerkAdapterRef.current.userId;
-      await clerkAdapterRef.current.signOut();
+      try {
+        await clerkAdapterRef.current.signOut();
+      } catch {
+        // Offline or Clerk failure must never block last-resort local wipe.
+      }
     }
     await clearAllDeviceData(database);
     supabaseClientRef.current = null;
@@ -760,6 +857,7 @@ export function AppSessionProvider({
     lastInitialSyncKeyRef.current = null;
     pendingUpgradeRef.current = false;
     writePendingUpgradeFlag(false);
+    setHasBootedOfflineCloud(false);
     prevPinEnabledRef.current = false;
     setPinUnlocked(true);
     setPendingMigrationCount(0);
@@ -798,6 +896,9 @@ export function AppSessionProvider({
     if (!isOnline) {
       return pendingCount > 0 ? `Offline (${pendingCount} pending)` : 'Offline';
     }
+    if (clerkAdapter.isLoaded && !clerkAdapter.isSignedIn) {
+      return 'Sign in required';
+    }
     if (lastSyncError || errorCount > 0) {
       return 'Sync error';
     }
@@ -810,6 +911,8 @@ export function AppSessionProvider({
     return 'Cloud ready';
   }, [
     activeUserId,
+    clerkAdapter.isLoaded,
+    clerkAdapter.isSignedIn,
     errorCount,
     isOnline,
     isSyncing,
@@ -832,6 +935,7 @@ export function AppSessionProvider({
       isSyncing,
       isClerkAvailable: clerkAdapter.isConfigured !== false,
       isClerkSignedIn: Boolean(clerkAdapter.isSignedIn && clerkAdapter.userId),
+      requiresSignIn,
       syncStatusLabel,
       pendingCount,
       pendingMigrationCount,
@@ -876,6 +980,7 @@ export function AppSessionProvider({
       pendingMigrationCount,
       recoverPinWithSecret,
       refreshSettings,
+      requiresSignIn,
       resetPinWithClerk,
       settings,
       signOutCleanly,

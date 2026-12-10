@@ -1,3 +1,4 @@
+import type { SupabaseClient } from '@supabase/supabase-js';
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -43,6 +44,7 @@ function SessionProbe() {
       <span data-testid="theme">{session.settings.theme}</span>
       <span data-testid="migration-count">{session.pendingMigrationCount}</span>
       <span data-testid="sync-label">{session.syncStatusLabel}</span>
+      <span data-testid="requires-sign-in">{String(session.requiresSignIn)}</span>
       <button type="button" onClick={() => void session.toggleTheme()}>
         Toggle Theme
       </button>
@@ -630,5 +632,314 @@ describe('Task 6: AppSessionContext, OnboardingScreen, LockScreen & MigrationMod
     expect(adapter.signOut).toHaveBeenCalledTimes(1);
     expect(await listActiveEntries('user_clean', testDb)).toHaveLength(0);
     expect(await listActiveEntries(null, testDb)).toHaveLength(1);
+  });
+
+  it('keeps activeUserId bound to lastSignedInUserId and reports Sign in required when online Cloud session is signed out', async () => {
+    const testDb = makeTestDb();
+    await updateDeviceSettings(
+      {
+        mode: 'cloud',
+        lastSignedInUserId: 'user_cloud_1',
+      },
+      testDb,
+    );
+
+    const adapter = makeAdapter({
+      isLoaded: true,
+      isSignedIn: false,
+      userId: null,
+    });
+
+    render(
+      <AppSessionProvider
+        database={testDb}
+        supabaseClientFactory={noSupabase}
+        clerkAdapter={adapter}
+      >
+        <SessionProbe />
+      </AppSessionProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('booting').textContent).toBe('false');
+    });
+
+    expect(screen.getByTestId('mode').textContent).toBe('cloud');
+    expect(screen.getByTestId('user-id').textContent).toBe('user_cloud_1');
+    expect(screen.getByTestId('requires-sign-in').textContent).toBe('true');
+    expect(screen.getByTestId('sync-label').textContent).toBe('Sign in required');
+  });
+
+  it('does not regress isBooting or drop activeUserId when transitioning offline-to-online while Clerk isLoaded is false', async () => {
+    const testDb = makeTestDb();
+    await updateDeviceSettings(
+      {
+        mode: 'cloud',
+        lastSignedInUserId: 'user_1',
+      },
+      testDb,
+    );
+
+    setNavigatorOnline(false);
+    const adapter = makeAdapter({
+      isLoaded: false,
+      isSignedIn: false,
+      userId: null,
+    });
+
+    render(
+      <AppSessionProvider
+        database={testDb}
+        supabaseClientFactory={noSupabase}
+        clerkAdapter={adapter}
+      >
+        <SessionProbe />
+      </AppSessionProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('booting').textContent).toBe('false');
+    });
+    expect(screen.getByTestId('user-id').textContent).toBe('user_1');
+
+    act(() => {
+      setNavigatorOnline(true);
+      window.dispatchEvent(new Event('online'));
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('online').textContent).toBe('true');
+    });
+    expect(screen.getByTestId('booting').textContent).toBe('false');
+    expect(screen.getByTestId('user-id').textContent).toBe('user_1');
+  });
+
+  it('eraseDeviceData completes local wipe even when clerkAdapter.signOut rejects', async () => {
+    const testDb = makeTestDb();
+    await updateDeviceSettings(
+      { mode: 'cloud', lastSignedInUserId: 'user_err' },
+      testDb,
+    );
+    await createEntry(
+      {
+        userId: 'user_err',
+        title: 'Offline Locked',
+        mood: 'tired',
+        text: 'Must wipe cleanly even if Clerk signOut fails',
+      },
+      testDb,
+    );
+    await setupPinLock(
+      {
+        pin: '1234',
+        idleTimeoutMs: 60_000,
+        recovery: { type: 'code', code: 'WXYZ-2345-ABCD' },
+      },
+      testDb,
+    );
+
+    const signOut = vi.fn(async () => {
+      throw new Error('Network unavailable');
+    });
+    const adapter = makeAdapter({
+      isLoaded: true,
+      isSignedIn: true,
+      userId: 'user_err',
+      signOut,
+    });
+
+    const user = userEvent.setup();
+    render(
+      <AppSessionProvider
+        database={testDb}
+        supabaseClientFactory={noSupabase}
+        clerkAdapter={adapter}
+      >
+        <LockScreen />
+        <SessionProbe />
+      </AppSessionProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('booting').textContent).toBe('false');
+    });
+
+    await user.click(screen.getByRole('button', { name: /Forgot PIN/i }));
+    await user.click(
+      screen.getByRole('button', { name: /Erase Device Data & Reset PIN/i }),
+    );
+    await user.click(
+      screen.getByRole('button', { name: /Confirm Permanent Erase/i }),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('mode').textContent).toBe('unset');
+      expect(screen.getByTestId('unlocked').textContent).toBe('true');
+    });
+    expect(signOut).toHaveBeenCalledTimes(1);
+    expect(await listActiveEntries('user_err', testDb)).toHaveLength(0);
+  });
+
+  it('signOutCleanly does not allow timed-out pre-signout runSync to resurrect cleared entries', async () => {
+    const testDb = makeTestDb();
+    await updateDeviceSettings(
+      { mode: 'cloud', lastSignedInUserId: 'user_slow' },
+      testDb,
+    );
+    await createEntry(
+      {
+        userId: 'user_slow',
+        title: 'Pending Before Signout',
+        mood: 'happy',
+        text: 'Pending entry',
+      },
+      testDb,
+    );
+
+    const slowSupabase = {
+      storage: {
+        from: () => ({
+          upload: async () => ({ error: null }),
+          remove: async () => ({ error: null }),
+          download: async () => ({ data: null, error: null }),
+          list: async () => ({ data: [], error: null }),
+        }),
+      },
+      from: () => ({
+        upsert: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 120));
+          return { error: null };
+        },
+        update: () => ({
+          eq: () => ({
+            eq: async () => ({ error: null }),
+          }),
+        }),
+        select: () => ({
+          eq: () => ({
+            order: async () => {
+              await new Promise((resolve) => setTimeout(resolve, 120));
+              return {
+                data: [
+                  {
+                    id: 'remote-resurrect-1',
+                    user_id: 'user_slow',
+                    title: 'Should Not Resurrect',
+                    mood: 'chill',
+                    text: 'Remote row arriving after sign-out',
+                    audio_path: null,
+                    audio_mime: null,
+                    audio_duration_sec: null,
+                    created_at: '2026-12-10T12:00:00.000Z',
+                    updated_at: '2026-12-10T12:00:00.000Z',
+                    deleted_at: null,
+                  },
+                ],
+                error: null,
+              };
+            },
+          }),
+        }),
+      }),
+    } as unknown as SupabaseClient;
+
+    const adapter = makeAdapter({
+      isLoaded: true,
+      isSignedIn: true,
+      userId: 'user_slow',
+    });
+
+    function SlowSignOutButton() {
+      const { signOutCleanly, mode } = useAppSession();
+      return (
+        <div>
+          <span data-testid="slow-signout-mode">{mode}</span>
+          <button type="button" onClick={() => void signOutCleanly()}>
+            Sign Out Slow
+          </button>
+        </div>
+      );
+    }
+
+    const user = userEvent.setup();
+    render(
+      <AppSessionProvider
+        database={testDb}
+        clerkAdapter={adapter}
+        supabaseClientFactory={() => slowSupabase}
+        signOutSyncTimeoutMs={25}
+      >
+        <SlowSignOutButton />
+      </AppSessionProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('slow-signout-mode').textContent).toBe('cloud');
+    });
+
+    await user.click(screen.getByRole('button', { name: 'Sign Out Slow' }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('slow-signout-mode').textContent).toBe('unset');
+    });
+
+    // Wait past the 120ms+120ms slow remote pull so any late write would have happened
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 350));
+    });
+
+    expect(await listActiveEntries('user_slow', testDb)).toHaveLength(0);
+    const saved = await getDeviceSettings(testDb);
+    expect(saved.lastSyncedAt.user_slow).toBeUndefined();
+  });
+
+  it('clears the cooldown alert banner when the 30s wrong-PIN cooldown expires', async () => {
+    vi.useFakeTimers({
+      toFake: ['setInterval', 'clearInterval', 'Date'],
+    });
+    vi.setSystemTime(new Date('2026-12-10T18:00:00.000Z'));
+
+    const testDb = makeTestDb();
+    await updateDeviceSettings({ mode: 'device_only' }, testDb);
+    await setupPinLock(
+      {
+        pin: '1234',
+        idleTimeoutMs: 60_000,
+        recovery: { type: 'code', code: 'WXYZ-2345-ABCD' },
+      },
+      testDb,
+    );
+    for (let i = 0; i < 4; i += 1) {
+      await verifyPin('9999', testDb);
+    }
+
+    const user = userEvent.setup();
+    render(
+      <AppSessionProvider
+        database={testDb}
+        supabaseClientFactory={noSupabase}
+        clerkAdapter={makeAdapter()}
+      >
+        <LockScreen />
+      </AppSessionProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '0' })).toBeEnabled();
+    });
+
+    await user.keyboard('9999{Enter}');
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/Try again in 30s/i);
+    });
+    expect(screen.getByRole('button', { name: '1' })).toBeDisabled();
+
+    await act(async () => {
+      vi.advanceTimersByTime(30_500);
+    });
+
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '1' })).toBeEnabled();
   });
 });
