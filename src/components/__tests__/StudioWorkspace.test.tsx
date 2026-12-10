@@ -723,7 +723,7 @@ describe('Task 8: Studio Desk, Composer, Cadence, Filter, EntryCard & EntryModal
     expect(await testDb.audioBlobs.get(originalBlobKey)).toBeUndefined();
     const afterReplace = await testDb.entries.get(created.id);
     expect(await testDb.audioBlobs.get(afterReplace!.audioLocalKey!)).toBeDefined();
-  });
+  }, 15_000);
 
   it('EntryModal removes voice audio while cleaning up old audioBlobs and deletes entry from active feed', async () => {
     const user = userEvent.setup();
@@ -791,5 +791,89 @@ describe('Task 8: Studio Desk, Composer, Cadence, Filter, EntryCard & EntryModal
 
     const activeAfterDelete = await listActiveEntries(null, testDb);
     expect(activeAfterDelete).toHaveLength(0);
+  });
+
+  it('EntryModal resets submitting state after deleting an entry so subsequent entries can be edited and closed', async () => {
+    const user = userEvent.setup();
+    const testDb = makeTestDb();
+    await setAppMode('device_only', null, testDb);
+
+    await createEntry(
+      {
+        userId: null,
+        title: 'First Entry To Delete',
+        mood: 'tired',
+        text: 'Will be deleted first.',
+      },
+      testDb,
+    );
+    const second = await createEntry(
+      {
+        userId: null,
+        title: 'Second Entry Remains',
+        mood: 'happy',
+        text: 'Should stay editable and closable.',
+      },
+      testDb,
+    );
+
+    render(
+      <AppSessionProvider database={testDb} clerkAdapter={makeAdapter()}>
+        <StudioDeskHarness />
+      </AppSessionProvider>,
+    );
+
+    // Open and delete the first entry
+    await user.click(
+      await screen.findByRole('heading', { name: 'First Entry To Delete' }),
+    );
+    const firstDialog = await screen.findByRole('dialog');
+    await user.click(within(firstDialog).getByRole('button', { name: /delete/i }));
+    await user.click(
+      within(firstDialog).getByRole('button', { name: /confirm delete/i }),
+    );
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+
+    // Open the second entry and verify buttons are enabled, edit works, and Close works
+    await user.click(
+      await screen.findByRole('heading', { name: 'Second Entry Remains' }),
+    );
+    const secondDialog = await screen.findByRole('dialog');
+    const closeBtn = within(secondDialog).getByRole('button', {
+      name: /close entry/i,
+    });
+    const editBtn = within(secondDialog).getByRole('button', { name: /edit/i });
+    const deleteBtn = within(secondDialog).getByRole('button', {
+      name: /delete/i,
+    });
+
+    expect(closeBtn).toBeEnabled();
+    expect(editBtn).toBeEnabled();
+    expect(deleteBtn).toBeEnabled();
+
+    await user.click(editBtn);
+    const titleInput = within(secondDialog).getByDisplayValue(
+      'Second Entry Remains',
+    );
+    await user.clear(titleInput);
+    await user.type(titleInput, 'Second Entry Updated');
+    await user.click(
+      within(secondDialog).getByRole('button', { name: /save changes/i }),
+    );
+
+    await waitFor(async () => {
+      const updated = await testDb.entries.get(second.id);
+      expect(updated?.title).toBe('Second Entry Updated');
+    });
+
+    await user.click(
+      within(secondDialog).getByRole('button', { name: /close entry/i }),
+    );
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
   });
 });

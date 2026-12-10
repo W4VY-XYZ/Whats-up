@@ -60,6 +60,7 @@ export function EntryModal({
     setDisplayEntry(entry);
     setMode('read');
     setConfirmDelete(false);
+    setIsSubmitting(false);
     setError(null);
     setAudioEditState({ type: 'keep' });
     setExistingAudio(null);
@@ -237,6 +238,7 @@ export function EntryModal({
           ? err.message
           : 'Could not delete this entry.',
       );
+    } finally {
       setIsSubmitting(false);
     }
   };
