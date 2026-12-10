@@ -1,0 +1,43 @@
+:root {
+  --font-display: 'Instrument Serif', Georgia, serif;
+  --font-sans: 'DM Sans', system-ui, sans-serif;
+  --font-mono: 'IBM Plex Mono', monospace;
+
+  /* Warm Parchment (Light) */
+  --bg-canvas: #F6F1E7;
+  --bg-surface: #FFFDF8;
+  --bg-alt: #EFE8DA;
+  --ink: #1F1A17;
+  --ink-muted: #6C6058;
+  --accent: #C85A32;
+  --accent-hover: #B14B26;
+  --accent-ink: #FFFDF8;
+  --sage: #4D6B53;
+  --sage-soft: rgba(77, 107, 83, 0.14);
+  --danger: #B33A2B;
+  --danger-soft: rgba(179, 58, 43, 0.12);
+  --border-ink: #1F1A17;
+  --shadow-color: #1F1A17;
+  --dot-color: rgba(31, 26, 23, 0.08);
+  --backdrop-color: rgba(31, 26, 23, 0.45);
+}
+
+[data-theme='dark'] {
+  /* Charcoal Sketchbook (Dark) */
+  --bg-canvas: #181512;
+  --bg-surface: #231F1B;
+  --bg-alt: #2C2722;
+  --ink: #F2ECE1;
+  --ink-muted: #B0A597;
+  --accent: #D9734E;
+  --accent-hover: #E38460;
+  --accent-ink: #181512;
+  --sage: #9CC7A4;
+  --sage-soft: rgba(156, 199, 164, 0.15);
+  --danger: #E06B5D;
+  --danger-soft: rgba(224, 107, 93, 0.15);
+  --border-ink: #E6DDD0;
+  --shadow-color: #D9734E;
+  --dot-color: rgba(242, 236, 225, 0.07);
+  --backdrop-color: rgba(12, 10, 8, 0.68);
+}

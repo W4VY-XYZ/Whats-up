@@ -1,0 +1,157 @@
+@import "tailwindcss";
+@import "./tokens.css";
+
+@layer base {
+  html,
+  body {
+    min-height: 100%;
+    background-color: var(--bg-canvas);
+    background-image: radial-gradient(var(--dot-color) 1px, transparent 1px);
+    background-size: 16px 16px;
+    color: var(--ink);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    transition:
+      background-color 180ms ease,
+      color 180ms ease;
+  }
+
+  ::selection {
+    background-color: var(--accent);
+    color: var(--accent-ink);
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-sans-ui {
+  font-family: var(--font-sans);
+}
+
+.font-mono-meta {
+  font-family: var(--font-mono);
+}
+
+.print-card {
+  background-color: var(--bg-surface);
+  color: var(--ink);
+  border: 2px solid var(--border-ink);
+  box-shadow: 4px 4px 0 0 var(--shadow-color);
+  transition:
+    transform 140ms ease,
+    box-shadow 140ms ease,
+    background-color 180ms ease,
+    border-color 180ms ease;
+}
+
+.print-card-interactive:hover {
+  transform: translate(-2px, -2px);
+  box-shadow: 6px 6px 0 0 var(--shadow-color);
+}
+
+.print-card-interactive:active {
+  transform: translate(1px, 1px);
+  box-shadow: 2px 2px 0 0 var(--shadow-color);
+}
+
+.print-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  border: 1.5px solid var(--border-ink);
+  box-shadow: 3px 3px 0 0 var(--shadow-color);
+  font-family: var(--font-sans);
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    transform 120ms ease,
+    box-shadow 120ms ease,
+    background-color 140ms ease,
+    color 140ms ease;
+}
+
+.print-btn:hover:not(:disabled) {
+  transform: translate(-2px, -2px);
+  box-shadow: 5px 5px 0 0 var(--shadow-color);
+}
+
+.print-btn:active:not(:disabled) {
+  transform: translate(1px, 1px);
+  box-shadow: 1px 1px 0 0 var(--shadow-color);
+}
+
+.print-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.print-btn-accent {
+  background-color: var(--accent);
+  color: var(--accent-ink);
+}
+
+.print-btn-accent:hover:not(:disabled) {
+  background-color: var(--accent-hover);
+}
+
+.print-btn-surface {
+  background-color: var(--bg-surface);
+  color: var(--ink);
+}
+
+.print-btn-surface:hover:not(:disabled) {
+  background-color: var(--bg-alt);
+}
+
+.print-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  border: 1.5px solid var(--border-ink);
+  background-color: var(--bg-alt);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  line-height: 1;
+}
+
+.print-input {
+  width: 100%;
+  background-color: var(--bg-surface);
+  color: var(--ink);
+  border: 1.5px solid var(--border-ink);
+  transition:
+    box-shadow 140ms ease,
+    border-color 140ms ease;
+}
+
+.print-input:focus {
+  outline: none;
+  box-shadow: 3px 3px 0 0 var(--accent);
+}
+
+.print-title-input {
+  width: 100%;
+  background-color: transparent;
+  color: var(--ink);
+  border: none;
+  border-bottom: 1.5px dashed var(--border-ink);
+  font-family: var(--font-display);
+}
+
+.print-title-input:focus {
+  outline: none;
+  border-bottom-style: solid;
+  border-bottom-color: var(--accent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .print-card,
+  .print-btn,
+  .print-input {
+    transition: none;
+  }
+}
