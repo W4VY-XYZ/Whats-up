@@ -11,3 +11,8 @@ node_modules/
 .vscode/
 __pycache__/
 *.pyc
+.agents
+.worktrees/
+.superpowers/
+dist/
+.env*.local
