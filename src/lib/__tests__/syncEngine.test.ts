@@ -133,9 +133,10 @@ function createFakeSupabase(options: FakeSupabaseOptions = {}) {
               if (options.onSelectRows) {
                 await options.onSelectRows();
               }
+              const gtMs = filters.gtUpdatedAt ? Date.parse(filters.gtUpdatedAt) : null;
               const matched = Array.from(rows.values())
                 .filter((row) => (!filters.user_id || row.user_id === filters.user_id))
-                .filter((row) => (!filters.gtUpdatedAt || row.updated_at > filters.gtUpdatedAt))
+                .filter((row) => gtMs === null || Date.parse(row.updated_at) > gtMs)
                 .map((row) => ({ ...row }));
               return Promise.resolve({ data: matched, error: null }).then(onfulfilled);
             },
@@ -789,5 +790,182 @@ describe('supabaseClient & syncEngine', () => {
     expect(syncedLocal?.syncStatus).toBe('synced');
     expect(syncedLocal?.syncError).toBeNull();
     expect(baseFake.rows.get(entry.id)?.title).toBe('Offline Edit');
+  });
+
+  it('uploads replacement audio even when lastSyncedAt is ahead of blobRecord.updatedAt (e.g. partial sync failure)', async () => {
+    const testDb = makeTestDb();
+    const initialBlob = new Blob([new Uint8Array([1, 2, 3])], { type: 'audio/mpeg' });
+    const replacementBlob = new Blob([new Uint8Array([4, 5, 6, 7])], { type: 'audio/mp4' });
+
+    const entry = await createEntry(
+      {
+        userId: 'user_1',
+        title: 'Voice Note',
+        mood: 'happy',
+        text: 'Initial version',
+        audio: { blob: initialBlob, mime: 'audio/mpeg', durationSec: 4 },
+      },
+      testDb,
+    );
+
+    const baseFake = createFakeSupabase({
+      initialRows: [
+        {
+          id: crypto.randomUUID(),
+          user_id: 'user_1',
+          title: 'Future Clock Device Entry',
+          mood: 'chill',
+          text: 'From a device with ahead clock',
+          audio_path: null,
+          audio_mime: null,
+          audio_duration_sec: null,
+          created_at: '2099-01-01T00:00:00.000Z',
+          updated_at: '2099-01-01T00:00:00.000Z',
+          deleted_at: null,
+        },
+      ],
+    });
+
+    // Initial sync succeeds
+    const firstSync = await runSync({
+      userId: 'user_1',
+      supabase: baseFake.supabase,
+      database: testDb,
+    });
+    expect(firstSync.errors).toEqual([]);
+    expect(baseFake.uploadCalls).toHaveLength(1);
+
+    // Replace audio with an audio/mp4 recording, then fail the first push while pull advances lastSyncedAt
+    await updateEntry(
+      entry.id,
+      { audio: { blob: replacementBlob, mime: 'audio/mp4', durationSec: 6 } },
+      testDb,
+    );
+
+    let failUpload = true;
+    const origStorageFrom = baseFake.supabase.storage.from.bind(baseFake.supabase.storage);
+    const flakySupabase = {
+      ...baseFake.supabase,
+      storage: {
+        from(bucket: string) {
+          const inner = origStorageFrom(bucket);
+          return {
+            ...inner,
+            async upload(path: string, blob: Blob, opts?: { contentType?: string }) {
+              if (failUpload) {
+                return { data: null, error: { message: 'Storage offline' } };
+              }
+              return inner.upload(path, blob, opts);
+            },
+          };
+        },
+      },
+    } as unknown as SupabaseClient;
+
+    const failedSync = await runSync({
+      userId: 'user_1',
+      supabase: flakySupabase,
+      database: testDb,
+    });
+    expect(failedSync.errors).toEqual(['Storage offline']);
+    const settingsAfterFail = await getDeviceSettings(testDb);
+    expect(settingsAfterFail.lastSyncedAt.user_1).toBe('2099-01-01T00:00:00.000Z');
+
+    // Retry when back online: must still upload the replacement audio even though lastSyncedAt is 2099
+    failUpload = false;
+    const retrySync = await runSync({
+      userId: 'user_1',
+      supabase: flakySupabase,
+      database: testDb,
+    });
+    expect(retrySync.errors).toEqual([]);
+    expect(retrySync.pushed).toBe(1);
+    expect(baseFake.uploadCalls).toHaveLength(2);
+    expect(baseFake.uploadCalls[1].path).toBe(`user_1/${entry.id}.mp4`);
+    expect(baseFake.removeCalls).toContainEqual([`user_1/${entry.id}.mp3`]);
+
+    const remoteRow = baseFake.rows.get(entry.id);
+    expect(remoteRow?.audio_path).toBe(`user_1/${entry.id}.mp4`);
+    expect(remoteRow?.audio_mime).toBe('audio/mp4');
+
+    const localAfter = await testDb.entries.get(entry.id);
+    expect(localAfter?.syncStatus).toBe('synced');
+    expect(localAfter?.uploadedAudioKey).toBe(localAfter?.audioLocalKey);
+
+    // Editing only title with audio: 'keep' must NOT re-upload unchanged audio
+    await updateEntry(entry.id, { title: 'Title Only Update', audio: 'keep' }, testDb);
+    const titleOnlySync = await runSync({
+      userId: 'user_1',
+      supabase: flakySupabase,
+      database: testDb,
+    });
+    expect(titleOnlySync.errors).toEqual([]);
+    expect(baseFake.uploadCalls).toHaveLength(2);
+  });
+
+  it('compares PostgREST +00:00 and trimmed fractional timestamps numerically and normalizes pulled ISO timestamps', async () => {
+    const testDb = makeTestDb();
+    const tombstoned = await createEntry(
+      {
+        userId: 'user_1',
+        title: 'Deleted at same instant',
+        mood: 'tired',
+        text: 'Should be removed on +00:00 tombstone',
+      },
+      testDb,
+    );
+    await testDb.entries.update(tombstoned.id, {
+      syncStatus: 'synced',
+      updatedAt: '2026-12-10T10:00:00.000Z',
+    });
+
+    const remotePulledId = crypto.randomUUID();
+    const fake = createFakeSupabase({
+      initialRows: [
+        {
+          id: tombstoned.id,
+          user_id: 'user_1',
+          title: tombstoned.title,
+          mood: tombstoned.mood,
+          text: tombstoned.text,
+          audio_path: null,
+          audio_mime: null,
+          audio_duration_sec: null,
+          created_at: tombstoned.createdAt,
+          updated_at: '2026-12-10T10:00:00+00:00',
+          deleted_at: '2026-12-10T10:00:00+00:00',
+        },
+        {
+          id: remotePulledId,
+          user_id: 'user_1',
+          title: 'PostgREST Timestamp',
+          mood: 'happy',
+          text: 'Trimmed fractional seconds',
+          audio_path: null,
+          audio_mime: null,
+          audio_duration_sec: null,
+          created_at: '2026-12-10T10:00:00+00:00',
+          updated_at: '2026-12-10T10:00:00.1+00:00',
+          deleted_at: null,
+        },
+      ],
+    });
+
+    const result = await runSync({
+      userId: 'user_1',
+      supabase: fake.supabase,
+      database: testDb,
+    });
+
+    expect(result.errors).toEqual([]);
+    expect(result.pulled).toBe(2);
+    expect(await testDb.entries.get(tombstoned.id)).toBeUndefined();
+
+    const pulled = await testDb.entries.get(remotePulledId);
+    expect(pulled?.createdAt).toBe('2026-12-10T10:00:00.000Z');
+    expect(pulled?.updatedAt).toBe('2026-12-10T10:00:00.100Z');
+
+    const settings = await getDeviceSettings(testDb);
+    expect(settings.lastSyncedAt.user_1).toBe('2026-12-10T10:00:00.100Z');
   });
 });

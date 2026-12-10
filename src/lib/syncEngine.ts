@@ -85,6 +85,18 @@ function formatError(err: unknown): string {
   return String(err);
 }
 
+function parseTimestampMs(iso: string | null | undefined): number {
+  if (!iso) {
+    return Number.NaN;
+  }
+  return Date.parse(iso);
+}
+
+function normalizeIsoTimestamp(iso: string): string {
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : iso;
+}
+
 async function removeStorageObjects(
   supabase: SupabaseClient,
   paths: string[],
@@ -118,12 +130,12 @@ async function markEntrySyncError(
 async function pushPendingUpsert(params: {
   entry: JournalEntry;
   userId: string;
-  lastSyncedAt: string | undefined;
   supabase: SupabaseClient;
   database: WhatsUpDatabase;
 }): Promise<boolean> {
-  const { entry, userId, lastSyncedAt, supabase, database } = params;
+  const { entry, userId, supabase, database } = params;
   let nextStoragePath = entry.audioStoragePath;
+  let nextUploadedAudioKey = entry.uploadedAudioKey ?? null;
   let staleStoragePathToRemove: string | null = null;
 
   if (entry.hasAudio) {
@@ -133,9 +145,7 @@ async function pushPendingUpsert(params: {
 
     const needsUpload =
       Boolean(blobRecord) &&
-      (!entry.audioStoragePath ||
-        !lastSyncedAt ||
-        blobRecord!.updatedAt > lastSyncedAt);
+      (!entry.audioStoragePath || entry.audioLocalKey !== entry.uploadedAudioKey);
 
     if (!blobRecord && !entry.audioStoragePath) {
       throw new Error(`Missing local audio blob for entry ${entry.id}.`);
@@ -157,10 +167,14 @@ async function pushPendingUpsert(params: {
         staleStoragePathToRemove = entry.audioStoragePath;
       }
       nextStoragePath = targetPath;
+      nextUploadedAudioKey = blobRecord.key;
     }
   } else if (entry.audioStoragePath) {
     await removeStorageObjects(supabase, [entry.audioStoragePath]);
     nextStoragePath = null;
+    nextUploadedAudioKey = null;
+  } else {
+    nextUploadedAudioKey = null;
   }
 
   const row: RemoteJournalRow = {
@@ -201,6 +215,7 @@ async function pushPendingUpsert(params: {
     }
     await database.entries.update(entry.id, {
       audioStoragePath: row.audio_path,
+      uploadedAudioKey: entry.hasAudio ? nextUploadedAudioKey : null,
       syncStatus: 'synced',
       syncError: null,
     });
@@ -268,7 +283,7 @@ async function pullRemoteUpdates(params: {
   database: WhatsUpDatabase;
 }): Promise<{ pulled: number; latestRemoteUpdatedAt: string | undefined }> {
   const { userId, since, supabase, database } = params;
-  const syncStartedAt = new Date().toISOString();
+  const syncStartedAtMs = Date.now();
 
   let query = supabase
     .from('journal_entries')
@@ -287,7 +302,8 @@ async function pullRemoteUpdates(params: {
 
   const remoteRows = (data ?? []) as RemoteJournalRow[];
   let pulled = 0;
-  let latestRemoteUpdatedAt = since;
+  let latestRemoteUpdatedAt = since ? normalizeIsoTimestamp(since) : undefined;
+  let latestRemoteUpdatedMs = parseTimestampMs(since);
 
   await database.transaction(
     'rw',
@@ -295,22 +311,31 @@ async function pullRemoteUpdates(params: {
     database.audioBlobs,
     async () => {
       for (const remote of remoteRows) {
-        if (!latestRemoteUpdatedAt || remote.updated_at > latestRemoteUpdatedAt) {
-          latestRemoteUpdatedAt = remote.updated_at;
+        const remoteUpdatedMs = parseTimestampMs(remote.updated_at);
+        const normalizedRemoteUpdatedAt = normalizeIsoTimestamp(remote.updated_at);
+
+        if (
+          Number.isFinite(remoteUpdatedMs) &&
+          (!Number.isFinite(latestRemoteUpdatedMs) ||
+            remoteUpdatedMs > latestRemoteUpdatedMs)
+        ) {
+          latestRemoteUpdatedMs = remoteUpdatedMs;
+          latestRemoteUpdatedAt = normalizedRemoteUpdatedAt;
         }
 
         const local = await database.entries.get(remote.id);
+        const localUpdatedMs = parseTimestampMs(local?.updatedAt);
 
         // Never overwrite an entry that has unsynced local changes or was edited while pull was in flight.
         if (
           local &&
-          (local.updatedAt > syncStartedAt || local.syncStatus !== 'synced')
+          (localUpdatedMs > syncStartedAtMs || local.syncStatus !== 'synced')
         ) {
           continue;
         }
 
         if (remote.deleted_at !== null) {
-          if (local && remote.updated_at >= local.updatedAt) {
+          if (local && remoteUpdatedMs >= localUpdatedMs) {
             if (local.audioLocalKey) {
               await database.audioBlobs.delete(local.audioLocalKey);
             }
@@ -320,7 +345,7 @@ async function pullRemoteUpdates(params: {
           continue;
         }
 
-        if (local && local.updatedAt >= remote.updated_at) {
+        if (local && localUpdatedMs >= remoteUpdatedMs) {
           continue;
         }
 
@@ -344,11 +369,14 @@ async function pullRemoteUpdates(params: {
           text: remote.text ?? '',
           hasAudio: Boolean(remote.audio_path),
           audioLocalKey: keepCachedAudioKey,
+          uploadedAudioKey: keepCachedAudioKey
+            ? (local?.uploadedAudioKey ?? keepCachedAudioKey)
+            : null,
           audioStoragePath: remote.audio_path ?? null,
           audioMime: remote.audio_mime ?? null,
           audioDurationSec: remote.audio_duration_sec ?? null,
-          createdAt: remote.created_at,
-          updatedAt: remote.updated_at,
+          createdAt: normalizeIsoTimestamp(remote.created_at),
+          updatedAt: normalizedRemoteUpdatedAt,
           deletedAt: null,
           syncStatus: 'synced',
           syncError: null,
@@ -399,7 +427,11 @@ export function runSync(params: {
             entry.syncStatus === 'pending_delete' ||
             entry.syncStatus === 'error'),
       )
-      .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
+      .sort(
+        (a, b) =>
+          parseTimestampMs(a.updatedAt) - parseTimestampMs(b.updatedAt) ||
+          a.updatedAt.localeCompare(b.updatedAt),
+      );
 
     for (const entry of pendingEntries) {
       const isDelete =
@@ -416,7 +448,6 @@ export function runSync(params: {
           : await pushPendingUpsert({
               entry,
               userId,
-              lastSyncedAt,
               supabase: params.supabase,
               database,
             });
@@ -441,7 +472,9 @@ export function runSync(params: {
 
       if (
         pullResult.latestRemoteUpdatedAt &&
-        pullResult.latestRemoteUpdatedAt !== lastSyncedAt
+        (!lastSyncedAt ||
+          parseTimestampMs(pullResult.latestRemoteUpdatedAt) !==
+            parseTimestampMs(lastSyncedAt))
       ) {
         const latestSettings = await getDeviceSettings(database);
         await updateDeviceSettings(
@@ -521,6 +554,7 @@ export async function downloadRemoteAudio(params: {
       ) {
         await database.entries.update(params.entryId, {
           audioLocalKey: blobKey,
+          uploadedAudioKey: blobKey,
         });
       }
     },

@@ -25,6 +25,7 @@ export interface JournalEntry {
   text: string;
   hasAudio: boolean;
   audioLocalKey: string | null;
+  uploadedAudioKey?: string | null;
   audioStoragePath: string | null;
   audioMime: string | null;
   audioDurationSec: number | null;
