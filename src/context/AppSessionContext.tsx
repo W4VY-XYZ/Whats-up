@@ -112,7 +112,7 @@ export interface AppSessionContextValue {
   toggleTheme: () => Promise<void>;
   chooseDeviceOnly: () => Promise<void>;
   triggerSignIn: () => void;
-  signOutCleanly: () => Promise<void>;
+  signOutCleanly: (options?: { forceWithPending?: boolean }) => Promise<void>;
   confirmMigration: () => Promise<void>;
   skipMigration: () => void;
   lockNow: () => void;
@@ -650,17 +650,33 @@ export function AppSessionProvider({
     clerkAdapterRef.current.openSignIn();
   }, []);
 
-  const signOutCleanly = useCallback(async () => {
-    if (debounceTimerRef.current !== null) {
-      window.clearTimeout(debounceTimerRef.current);
-      debounceTimerRef.current = null;
-    }
+  const signOutCleanly = useCallback(
+    async (options?: { forceWithPending?: boolean }) => {
+      const userIdToClear = activeUserId ?? settings.lastSignedInUserId;
+      if (userIdToClear && !isOnline && !options?.forceWithPending) {
+        const hasPendingOffline = (await database.entries.toArray()).some(
+          (entry) =>
+            entry.userId === userIdToClear &&
+            (entry.syncStatus === 'pending_upsert' ||
+              entry.syncStatus === 'pending_delete' ||
+              entry.syncStatus === 'error'),
+        );
+        if (hasPendingOffline) {
+          throw new Error(
+            'You are offline with unsynced entries. Confirm sign-out to discard unsynced local changes.',
+          );
+        }
+      }
 
-    const signOutGen = ++sessionGenerationRef.current;
-    const userIdToClear = activeUserId ?? settings.lastSignedInUserId;
-    if (userIdToClear) {
-      suppressedAutoCloudUserRef.current = userIdToClear;
-    }
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+
+      const signOutGen = ++sessionGenerationRef.current;
+      if (userIdToClear) {
+        suppressedAutoCloudUserRef.current = userIdToClear;
+      }
 
     let inFlightSyncPromise: Promise<unknown> | null = null;
     let syncSettled = true;

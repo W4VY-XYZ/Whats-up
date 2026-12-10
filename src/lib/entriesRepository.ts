@@ -14,6 +14,8 @@ export interface CreateEntryInput {
   mood: MoodId;
   text: string;
   audio?: EntryAudioInput | null;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface UpdateEntryPatch {
@@ -49,6 +51,8 @@ export async function createEntry(
   assertValidMood(input.mood);
 
   const nowIso = nextMonotonicIso();
+  const createdAt = input.createdAt ?? nowIso;
+  const updatedAt = input.updatedAt ?? createdAt;
   const id = crypto.randomUUID();
   const audio = input.audio ?? null;
   const audioLocalKey = audio ? crypto.randomUUID() : null;
@@ -64,8 +68,8 @@ export async function createEntry(
     audioStoragePath: null,
     audioMime: audio ? audio.mime : null,
     audioDurationSec: audio ? audio.durationSec : null,
-    createdAt: nowIso,
-    updatedAt: nowIso,
+    createdAt,
+    updatedAt,
     deletedAt: null,
     syncStatus: input.userId === null ? 'local_only' : 'pending_upsert',
     syncError: null,
@@ -82,7 +86,7 @@ export async function createEntry(
           blob: audio.blob,
           mime: audio.mime,
           durationSec: audio.durationSec,
-          updatedAt: nowIso,
+          updatedAt,
         };
         await database.audioBlobs.put(blobRecord);
       }
