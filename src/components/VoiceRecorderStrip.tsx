@@ -39,6 +39,9 @@ export function VoiceRecorderStrip({
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
 
+  const recordedAudioRef = useRef<RecordedAudio | null>(recordedAudio);
+  recordedAudioRef.current = recordedAudio;
+
   const prevInitialRef = useRef<RecordedAudio | null | undefined>(undefined);
   const lastNotifiedRef = useRef<RecordedAudio | null>(initialAudio ?? null);
   const skipNextNotifyRef = useRef(false);
@@ -49,6 +52,10 @@ export function VoiceRecorderStrip({
     }
     prevInitialRef.current = initialAudio;
     lastNotifiedRef.current = initialAudio;
+    if (initialAudio === recordedAudioRef.current) {
+      skipNextNotifyRef.current = false;
+      return;
+    }
     skipNextNotifyRef.current = true;
     loadExistingAudio(initialAudio);
   }, [initialAudio, loadExistingAudio]);

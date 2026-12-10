@@ -1,7 +1,9 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { RecordedAudio } from '../../hooks/useVoiceRecorder';
 import { AppSessionProvider, type ClerkAdapter } from '../../context/AppSessionContext';
 import { createDatabase, type WhatsUpDatabase } from '../../lib/db';
 import { createEntry } from '../../lib/entriesRepository';
@@ -255,6 +257,59 @@ describe('Task 7: VoiceRecorderStrip & AudioWaveformPlayer', () => {
     });
     expect(onChange).toHaveBeenCalledTimes(1);
     expect(onChange).toHaveBeenCalledWith(null);
+  });
+
+  it('invokes onChange(null) on clear when used with controlled initialAudio={audio} and onChange={setAudio}', async () => {
+    const user = userEvent.setup();
+    createMockAudioEnvironment();
+    const onChangeSpy = vi.fn();
+
+    function ControlledWrapper() {
+      const [audio, setAudio] = useState<RecordedAudio | null>(null);
+      return (
+        <div>
+          <VoiceRecorderStrip
+            initialAudio={audio}
+            onChange={(next) => {
+              onChangeSpy(next);
+              setAudio(next);
+            }}
+          />
+          <span data-testid="controlled-state">{audio ? audio.mime : 'none'}</span>
+        </div>
+      );
+    }
+
+    render(<ControlledWrapper />);
+
+    expect(screen.getByTestId('controlled-state')).toHaveTextContent('none');
+
+    await user.click(screen.getByRole('button', { name: /start recording/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /stop recording/i })).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole('button', { name: /stop recording/i }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('controlled-state')).toHaveTextContent('audio/mpeg');
+      expect(screen.getByRole('button', { name: /clear recording/i })).toBeInTheDocument();
+    });
+
+    expect(onChangeSpy).toHaveBeenCalledTimes(1);
+    expect(onChangeSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({ mime: 'audio/mpeg' }),
+    );
+
+    await user.click(screen.getByRole('button', { name: /clear recording/i }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('controlled-state')).toHaveTextContent('none');
+      expect(screen.getByRole('button', { name: /start recording/i })).toBeInTheDocument();
+    });
+
+    expect(onChangeSpy).toHaveBeenCalledTimes(2);
+    expect(onChangeSpy).toHaveBeenLastCalledWith(null);
   });
 
   it('drives 20 live waveform bars while recording, cleans up resources on stop, and renders inline preview + clear button', async () => {
