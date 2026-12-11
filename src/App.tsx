@@ -261,6 +261,22 @@ export function App() {
         </div>
       </main>
 
+      <footer
+        className="mx-auto w-full max-w-5xl px-4 sm:px-6 pb-8 pt-2 text-xs font-mono-meta flex flex-wrap items-center justify-between gap-2"
+        style={{ color: 'var(--ink-muted)' }}
+      >
+        <span>What&apos;s Up? · Studio Journal</span>
+        <div className="flex items-center gap-3">
+          <a href="/privacy" className="underline hover:opacity-80">
+            Privacy Policy
+          </a>
+          <span>·</span>
+          <a href="/terms" className="underline hover:opacity-80">
+            Terms &amp; Conditions
+          </a>
+        </div>
+      </footer>
+
       <EntryModal entry={openEntry} onClose={() => setOpenEntry(null)} />
 
       <SettingsDrawer

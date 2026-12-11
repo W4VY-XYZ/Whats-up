@@ -240,6 +240,15 @@ export function OnboardingScreen() {
         style={{ color: 'var(--ink-muted)' }}
       >
         <span>Local IndexedDB storage ready</span>
+        <div className="flex items-center gap-3">
+          <a href="/privacy" className="underline hover:opacity-80">
+            Privacy Policy
+          </a>
+          <span>·</span>
+          <a href="/terms" className="underline hover:opacity-80">
+            Terms &amp; Conditions
+          </a>
+        </div>
         <span>Supports 4-6 digit PIN lock &amp; JSON backups</span>
       </footer>
     </div>
