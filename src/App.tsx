@@ -5,6 +5,7 @@ import { AuthModal } from './components/AuthModal';
 import { ComposerCard } from './components/ComposerCard';
 import { EntryCard } from './components/EntryCard';
 import { EntryModal } from './components/EntryModal';
+import { LegalPage } from './components/LegalPages';
 import { LockScreen } from './components/LockScreen';
 import { MigrationModal } from './components/MigrationModal';
 import { MoodCadenceStrip } from './components/MoodCadenceStrip';
@@ -93,6 +94,17 @@ export function App() {
         </div>
       </div>
     );
+  }
+
+  const pathname =
+    typeof window !== 'undefined' ? window.location.pathname : '/';
+
+  if (pathname === '/privacy') {
+    return <LegalPage page="privacy" />;
+  }
+
+  if (pathname === '/terms') {
+    return <LegalPage page="terms" />;
   }
 
   const isSsoCallback =
