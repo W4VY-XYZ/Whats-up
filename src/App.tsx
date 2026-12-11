@@ -1,5 +1,6 @@
 import { AlertCircle, BookOpen, LogIn } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
+import { AuthModal } from './components/AuthModal';
 import { ComposerCard } from './components/ComposerCard';
 import { EntryCard } from './components/EntryCard';
 import { EntryModal } from './components/EntryModal';
@@ -94,11 +95,21 @@ export function App() {
   }
 
   if (mode === 'unset') {
-    return <OnboardingScreen />;
+    return (
+      <>
+        <OnboardingScreen />
+        <AuthModal />
+      </>
+    );
   }
 
   if (!isUnlocked) {
-    return <LockScreen />;
+    return (
+      <>
+        <LockScreen />
+        <AuthModal />
+      </>
+    );
   }
 
   return (
@@ -223,6 +234,7 @@ export function App() {
       />
 
       {pendingMigrationCount > 0 && <MigrationModal />}
+      <AuthModal />
     </div>
   );
 }

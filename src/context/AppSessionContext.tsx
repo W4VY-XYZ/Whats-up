@@ -202,6 +202,7 @@ export interface AppSessionContextValue {
   isSyncing: boolean;
   isClerkAvailable: boolean;
   isClerkSignedIn: boolean;
+  isAuthModalOpen: boolean;
   requiresSignIn: boolean;
   syncStatusLabel: string;
   pendingCount: number;
@@ -210,6 +211,7 @@ export interface AppSessionContextValue {
   toggleTheme: () => Promise<void>;
   chooseDeviceOnly: () => Promise<void>;
   triggerSignIn: () => void;
+  closeAuthModal: () => void;
   signOutCleanly: (options?: { forceWithPending?: boolean }) => Promise<void>;
   confirmMigration: () => Promise<void>;
   skipMigration: () => void;
@@ -839,12 +841,18 @@ export function AppSessionProvider({
     applySettingsUpdate(updated);
   }, [applySettingsUpdate, database]);
 
+  const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
+
+  const closeAuthModal = useCallback(() => {
+    setIsAuthModalOpen(false);
+  }, []);
+
   const triggerSignIn = useCallback(() => {
     sessionGenerationRef.current += 1;
     suppressedAutoCloudUserRef.current = null;
     pendingUpgradeRef.current = true;
     writePendingUpgradeFlag(true);
-    clerkAdapterRef.current.openSignIn();
+    setIsAuthModalOpen(true);
   }, []);
 
   const signOutCleanly = useCallback(
@@ -1193,6 +1201,7 @@ export function AppSessionProvider({
       isSyncing,
       isClerkAvailable: clerkAdapter.isConfigured !== false,
       isClerkSignedIn: Boolean(clerkAdapter.isSignedIn && clerkAdapter.userId),
+      isAuthModalOpen,
       requiresSignIn,
       syncStatusLabel,
       pendingCount,
@@ -1201,6 +1210,7 @@ export function AppSessionProvider({
       toggleTheme,
       chooseDeviceOnly,
       triggerSignIn,
+      closeAuthModal,
       signOutCleanly,
       confirmMigration,
       skipMigration,
@@ -1222,12 +1232,14 @@ export function AppSessionProvider({
       clerkAdapter.isSignedIn,
       clerkAdapter.user,
       clerkAdapter.userId,
+      closeAuthModal,
       confirmMigration,
       database,
       deleteCloudData,
       entriesVersion,
       eraseDeviceData,
       getSupabaseClient,
+      isAuthModalOpen,
       isBooting,
       isOnline,
       isSyncing,

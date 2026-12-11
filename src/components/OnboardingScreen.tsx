@@ -10,6 +10,7 @@ import {
 import { motion } from 'motion/react';
 import { useState } from 'react';
 import { useAppSession } from '../context/AppSessionContext';
+import { BrandLogo } from './BrandLogo';
 
 /**
  * First-launch mode selection screen offering Device-Only or Clerk Cloud Sync.
@@ -77,9 +78,12 @@ export function OnboardingScreen() {
           transition={{ duration: 0.25 }}
           className="mb-8 sm:mb-10"
         >
-          <h1 className="font-display text-4xl sm:text-6xl tracking-tight leading-none mb-3">
-            What&apos;s Up?
-          </h1>
+          <div className="flex items-center gap-3 mb-3">
+            <BrandLogo size={36} />
+            <h1 className="font-display text-4xl sm:text-6xl tracking-tight leading-none">
+              What&apos;s Up?
+            </h1>
+          </div>
           <p
             className="text-base sm:text-lg max-w-xl leading-relaxed"
             style={{ color: 'var(--ink-muted)' }}
@@ -215,7 +219,7 @@ export function OnboardingScreen() {
                 onClick={triggerSignIn}
                 className="print-btn print-btn-accent w-full px-4 py-3 rounded-sm text-sm sm:text-base"
               >
-                <span>Sign In with Clerk</span>
+                <span>Sign In</span>
                 <ArrowRight className="w-4 h-4" />
               </button>
               {!isClerkAvailable && (

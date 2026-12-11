@@ -10,6 +10,7 @@ import {
   WifiOff,
 } from 'lucide-react';
 import { useAppSession } from '../context/AppSessionContext';
+import { BrandLogo } from './BrandLogo';
 
 export interface TopBarProps {
   onOpenSettings: () => void;
@@ -96,6 +97,7 @@ export function TopBar({ onOpenSettings, onTriggerSync }: TopBarProps) {
     >
       <div className="mx-auto w-full max-w-6xl px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
         <div className="flex items-center gap-3 min-w-0">
+          <BrandLogo size={30} />
           <h1 className="font-display text-2xl sm:text-3xl tracking-tight leading-none truncate">
             What&apos;s Up?
           </h1>

@@ -4,7 +4,6 @@ import {
   Cloud,
   Delete,
   KeyRound,
-  Lock,
   ShieldCheck,
   Trash2,
   X,
@@ -13,6 +12,7 @@ import { motion } from 'motion/react';
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { useAppSession } from '../context/AppSessionContext';
 import { validatePinFormat } from '../lib/pinCrypto';
+import { BrandLogo } from './BrandLogo';
 
 const MAX_PIN_LENGTH = 6;
 const MIN_PIN_LENGTH = 4;
@@ -331,15 +331,9 @@ export function LockScreen() {
         className="print-card w-full max-w-sm p-6 sm:p-7 rounded-sm"
       >
         <div className="flex flex-col items-center text-center mb-6">
-          <span
-            className="inline-flex items-center justify-center w-12 h-12 rounded-sm border-2 mb-3"
-            style={{
-              borderColor: 'var(--border-ink)',
-              backgroundColor: 'var(--bg-alt)',
-            }}
-          >
-            <Lock className="w-5 h-5" />
-          </span>
+          <div className="mb-3 flex items-center justify-center gap-2">
+            <BrandLogo size={36} />
+          </div>
           <h1 className="font-display text-3xl leading-tight">Journal Locked</h1>
           <p className="text-sm mt-1" style={{ color: 'var(--ink-muted)' }}>
             Enter your 4-6 digit PIN to open What&apos;s Up?
