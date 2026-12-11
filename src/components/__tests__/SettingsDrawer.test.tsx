@@ -201,10 +201,10 @@ describe('Task 9: SettingsDrawer', () => {
     });
 
     // Update timeout while active
-    await user.selectOptions(
-      within(dialog).getByLabelText(/Auto-lock timeout/i),
-      '1800000',
+    const timeoutSelect = await within(dialog).findByLabelText(
+      /Auto-lock timeout/i,
     );
+    await user.selectOptions(timeoutSelect, '1800000');
     await waitFor(async () => {
       expect((await getDeviceSettings(testDb)).pinConfig?.idleTimeoutMs).toBe(
         1_800_000,
