@@ -82,6 +82,10 @@ function WaveformPlayerView({
   );
 
   useEffect(() => {
+    pendingAutoPlayRef.current = false;
+  }, [seedKey]);
+
+  useEffect(() => {
     setDuration(
       Number.isFinite(initialDurationSec) && initialDurationSec > 0
         ? initialDurationSec
@@ -217,7 +221,10 @@ function WaveformPlayerView({
   };
 
   const handleTrackKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    const maxSec = effectiveDuration > 0 ? effectiveDuration : 100;
+    if (effectiveDuration <= 0) {
+      return;
+    }
+    const maxSec = effectiveDuration;
     if (event.key === 'ArrowRight' || event.key === 'ArrowUp') {
       event.preventDefault();
       seekToSeconds(Math.min(maxSec, currentTime + KEYBOARD_SEEK_STEP_SEC));
@@ -235,6 +242,12 @@ function WaveformPlayerView({
 
   const displayedError = externalError ?? playbackError;
   const activeBars = Math.round(progressRatio * bars.length);
+  const ariaValueMax =
+    effectiveDuration > 0 ? Math.max(1, Math.round(effectiveDuration)) : 0;
+  const ariaValueNow = Math.max(
+    0,
+    Math.min(ariaValueMax, Math.round(currentTime)),
+  );
 
   return (
     <div
@@ -304,8 +317,8 @@ function WaveformPlayerView({
           tabIndex={0}
           aria-label="Audio playback position"
           aria-valuemin={0}
-          aria-valuemax={Math.max(1, Math.round(effectiveDuration))}
-          aria-valuenow={Math.round(currentTime)}
+          aria-valuemax={ariaValueMax}
+          aria-valuenow={ariaValueNow}
           aria-valuetext={`${formatDuration(currentTime)} of ${formatDuration(effectiveDuration)}`}
           onPointerDown={handleTrackPointerDown}
           onKeyDown={handleTrackKeyDown}

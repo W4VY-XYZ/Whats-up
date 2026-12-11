@@ -6,6 +6,14 @@ import { getDeviceSettings, updateDeviceSettings } from './settingsRepository';
 
 const VOICE_NOTES_BUCKET = 'voice-notes';
 const STORAGE_LIST_PAGE_SIZE = 100;
+const PULL_PAGE_SIZE = 1000;
+
+class SyncAbortedError extends Error {
+  constructor() {
+    super('Sync aborted.');
+    this.name = 'SyncAbortedError';
+  }
+}
 
 export interface SyncResult {
   pushed: number;
@@ -132,8 +140,9 @@ async function pushPendingUpsert(params: {
   userId: string;
   supabase: SupabaseClient;
   database: WhatsUpDatabase;
+  signal?: AbortSignal;
 }): Promise<boolean> {
-  const { entry, userId, supabase, database } = params;
+  const { entry, userId, supabase, database, signal } = params;
   let nextStoragePath = entry.audioStoragePath;
   let nextUploadedAudioKey = entry.uploadedAudioKey ?? null;
   let staleStoragePathToRemove: string | null = null;
@@ -163,6 +172,30 @@ async function pushPendingUpsert(params: {
       if (uploadError) {
         throw new Error(uploadError.message);
       }
+
+      let shouldAbortStaleUpsert = false;
+      await database.transaction('rw', database.entries, async () => {
+        const latest = await database.entries.get(entry.id);
+        if (
+          latest &&
+          latest.deletedAt === null &&
+          latest.hasAudio &&
+          latest.audioLocalKey === blobRecord.key
+        ) {
+          await database.entries.update(entry.id, {
+            audioStoragePath: targetPath,
+            uploadedAudioKey: blobRecord.key,
+          });
+        } else {
+          shouldAbortStaleUpsert = true;
+        }
+      });
+
+      if (shouldAbortStaleUpsert) {
+        await removeStorageObjects(supabase, [targetPath]);
+        return false;
+      }
+
       if (entry.audioStoragePath && entry.audioStoragePath !== targetPath) {
         staleStoragePathToRemove = entry.audioStoragePath;
       }
@@ -175,6 +208,10 @@ async function pushPendingUpsert(params: {
     nextUploadedAudioKey = null;
   } else {
     nextUploadedAudioKey = null;
+  }
+
+  if (signal?.aborted) {
+    return false;
   }
 
   const row: RemoteJournalRow = {
@@ -281,26 +318,52 @@ async function pullRemoteUpdates(params: {
   since: string | undefined;
   supabase: SupabaseClient;
   database: WhatsUpDatabase;
+  signal?: AbortSignal;
 }): Promise<{ pulled: number; latestRemoteUpdatedAt: string | undefined }> {
-  const { userId, since, supabase, database } = params;
+  const { userId, since, supabase, database, signal } = params;
   const syncStartedAtMs = Date.now();
 
-  let query = supabase
-    .from('journal_entries')
-    .select('*')
-    .eq('user_id', userId)
-    .order('updated_at', { ascending: true });
+  const remoteRows: RemoteJournalRow[] = [];
+  let offset = 0;
 
-  if (since) {
-    query = query.gt('updated_at', since);
+  while (true) {
+    if (signal?.aborted) {
+      return { pulled: 0, latestRemoteUpdatedAt: undefined };
+    }
+
+    let query = supabase
+      .from('journal_entries')
+      .select('*')
+      .eq('user_id', userId)
+      .order('updated_at', { ascending: true })
+      .order('id', { ascending: true })
+      .range(offset, offset + PULL_PAGE_SIZE - 1);
+
+    if (since) {
+      query = query.gt('updated_at', since);
+    }
+
+    const { data, error } = await query;
+    if (error) {
+      throw new Error(error.message);
+    }
+    if (signal?.aborted) {
+      return { pulled: 0, latestRemoteUpdatedAt: undefined };
+    }
+
+    const page = (data ?? []) as RemoteJournalRow[];
+    remoteRows.push(...page);
+
+    if (page.length < PULL_PAGE_SIZE) {
+      break;
+    }
+    offset += PULL_PAGE_SIZE;
   }
 
-  const { data, error } = await query;
-  if (error) {
-    throw new Error(error.message);
+  if (signal?.aborted) {
+    return { pulled: 0, latestRemoteUpdatedAt: undefined };
   }
 
-  const remoteRows = (data ?? []) as RemoteJournalRow[];
   let pulled = 0;
   let latestRemoteUpdatedAt = since ? normalizeIsoTimestamp(since) : undefined;
   let latestRemoteUpdatedMs = parseTimestampMs(since);
@@ -310,7 +373,13 @@ async function pullRemoteUpdates(params: {
     database.entries,
     database.audioBlobs,
     async () => {
+      if (signal?.aborted) {
+        throw new SyncAbortedError();
+      }
       for (const remote of remoteRows) {
+        if (signal?.aborted) {
+          throw new SyncAbortedError();
+        }
         const remoteUpdatedMs = parseTimestampMs(remote.updated_at);
         const normalizedRemoteUpdatedAt = normalizeIsoTimestamp(remote.updated_at);
 
@@ -324,6 +393,9 @@ async function pullRemoteUpdates(params: {
         }
 
         const local = await database.entries.get(remote.id);
+        if (signal?.aborted) {
+          throw new SyncAbortedError();
+        }
         const localUpdatedMs = parseTimestampMs(local?.updatedAt);
 
         // Never overwrite an entry that has unsynced local changes or was edited while pull was in flight.
@@ -399,6 +471,7 @@ export function runSync(params: {
   userId: string;
   supabase: SupabaseClient;
   database?: WhatsUpDatabase;
+  signal?: AbortSignal;
 }): Promise<SyncResult> {
   const database = params.database ?? db;
   const userId = params.userId.trim();
@@ -411,6 +484,10 @@ export function runSync(params: {
   }
 
   return withSyncLock(database, userId, async () => {
+    if (params.signal?.aborted) {
+      return { pushed: 0, pulled: 0, errors: [] };
+    }
+
     const errors: string[] = [];
     let pushed = 0;
     let pulled = 0;
@@ -434,6 +511,9 @@ export function runSync(params: {
       );
 
     for (const entry of pendingEntries) {
+      if (params.signal?.aborted) {
+        return { pushed, pulled: 0, errors };
+      }
       const isDelete =
         entry.syncStatus === 'pending_delete' || entry.deletedAt !== null;
 
@@ -450,6 +530,7 @@ export function runSync(params: {
               userId,
               supabase: params.supabase,
               database,
+              signal: params.signal,
             });
         if (ok) {
           pushed += 1;
@@ -461,13 +542,21 @@ export function runSync(params: {
       }
     }
 
+    if (params.signal?.aborted) {
+      return { pushed, pulled: 0, errors };
+    }
+
     try {
       const pullResult = await pullRemoteUpdates({
         userId,
         since: lastSyncedAt,
         supabase: params.supabase,
         database,
+        signal: params.signal,
       });
+      if (params.signal?.aborted) {
+        return { pushed, pulled: 0, errors };
+      }
       pulled = pullResult.pulled;
 
       if (
@@ -477,6 +566,9 @@ export function runSync(params: {
             parseTimestampMs(lastSyncedAt))
       ) {
         const latestSettings = await getDeviceSettings(database);
+        if (params.signal?.aborted) {
+          return { pushed, pulled: 0, errors };
+        }
         await updateDeviceSettings(
           {
             lastSyncedAt: {
@@ -488,6 +580,9 @@ export function runSync(params: {
         );
       }
     } catch (err) {
+      if (err instanceof SyncAbortedError || params.signal?.aborted) {
+        return { pushed, pulled: 0, errors };
+      }
       errors.push(formatError(err));
     }
 
@@ -531,7 +626,7 @@ export async function downloadRemoteAudio(params: {
     ? data
     : new Blob([data], { type: resolvedMime });
 
-  const blobKey = existingEntry?.audioLocalKey ?? crypto.randomUUID();
+  const blobKey = crypto.randomUUID();
   const record: AudioBlobRecord = {
     key: blobKey,
     blob: typedBlob,
@@ -545,13 +640,15 @@ export async function downloadRemoteAudio(params: {
     database.entries,
     database.audioBlobs,
     async () => {
-      await database.audioBlobs.put(record);
       const latestEntry = await database.entries.get(params.entryId);
       if (
         latestEntry &&
         latestEntry.deletedAt === null &&
+        latestEntry.hasAudio &&
+        !latestEntry.audioLocalKey &&
         latestEntry.audioStoragePath === params.audioPath
       ) {
+        await database.audioBlobs.put(record);
         await database.entries.update(params.entryId, {
           audioLocalKey: blobKey,
           uploadedAudioKey: blobKey,

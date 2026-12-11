@@ -54,11 +54,18 @@ function createMockSupabase() {
       update: vi.fn(() => ({
         eq: vi.fn(() => ({ eq: vi.fn(async () => ({ error: null })) })),
       })),
-      select: vi.fn(() => ({
-        eq: vi.fn(() => ({
-          order: vi.fn(async () => ({ data: [], error: null })),
-        })),
-      })),
+      select: vi.fn(() => {
+        const builder = {
+          eq: vi.fn(() => builder),
+          gt: vi.fn(() => builder),
+          order: vi.fn(() => builder),
+          range: vi.fn(() => builder),
+          then: <TResult1 = { data: unknown[]; error: null }>(
+            onfulfilled?: (value: { data: unknown[]; error: null }) => TResult1 | PromiseLike<TResult1>,
+          ) => Promise.resolve({ data: [], error: null }).then(onfulfilled),
+        };
+        return builder;
+      }),
     })),
   } as unknown as SupabaseClient;
 
@@ -358,8 +365,10 @@ describe('Task 9: SettingsDrawer', () => {
     });
 
     // First click on Sign Out while offline with pending entries must prompt warning
-    await user.click(within(dialog).getByRole('button', { name: /^Sign Out$/i }));
+    const signOutBtn = within(dialog).getByRole('button', { name: /^Sign Out$/i });
+    await user.click(signOutBtn);
 
+    expect(signOutBtn).toBeDisabled();
     expect(adapter.signOut).not.toHaveBeenCalled();
     expect(within(dialog).getByRole('alert')).toHaveTextContent(/unsynced/i);
     expect(

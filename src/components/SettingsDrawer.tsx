@@ -146,6 +146,7 @@ export function SettingsDrawer({ isOpen, onClose }: SettingsDrawerProps) {
   } = useAppSession();
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
 
   // Account & sync UI state
   const [confirmOfflineSignOut, setConfirmOfflineSignOut] = useState(false);
@@ -178,8 +179,26 @@ export function SettingsDrawer({ isOpen, onClose }: SettingsDrawerProps) {
 
   const isAnyBusy = accountBusy || pinBusy || backupBusy;
 
+  const clearCopiedTimer = () => {
+    if (copiedTimerRef.current !== null) {
+      window.clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = null;
+    }
+    setCopiedCode(false);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
+    };
+  }, []);
+
   useEffect(() => {
     if (!isOpen) {
+      clearCopiedTimer();
       setConfirmOfflineSignOut(false);
       setConfirmDeleteCloud(false);
       setConfirmClearDevice(false);
@@ -213,7 +232,7 @@ export function SettingsDrawer({ isOpen, onClose }: SettingsDrawerProps) {
     setRecoveryQuestion('');
     setRecoveryAnswer('');
     setGeneratedCode('');
-    setCopiedCode(false);
+    clearCopiedTimer();
     setPinError(null);
     setPinNotice(null);
     setIsPinFormOpen(true);
@@ -289,8 +308,14 @@ export function SettingsDrawer({ isOpen, onClose }: SettingsDrawerProps) {
     }
     try {
       await navigator.clipboard?.writeText(generatedCode);
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
       setCopiedCode(true);
-      window.setTimeout(() => setCopiedCode(false), 2000);
+      copiedTimerRef.current = window.setTimeout(() => {
+        copiedTimerRef.current = null;
+        setCopiedCode(false);
+      }, 2000);
     } catch {
       setPinError('Clipboard access unavailable. Use Download .txt instead.');
     }
@@ -680,7 +705,7 @@ export function SettingsDrawer({ isOpen, onClose }: SettingsDrawerProps) {
 
                     <button
                       type="button"
-                      disabled={accountBusy}
+                      disabled={accountBusy || confirmOfflineSignOut}
                       onClick={() => void handleSignOutClick()}
                       className="print-btn print-btn-surface flex-1 py-2 px-3 rounded-sm text-xs"
                     >
@@ -1152,9 +1177,10 @@ export function SettingsDrawer({ isOpen, onClose }: SettingsDrawerProps) {
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() =>
-                                    setGeneratedCode(generateRecoveryCode())
-                                  }
+                                  onClick={() => {
+                                    clearCopiedTimer();
+                                    setGeneratedCode(generateRecoveryCode());
+                                  }}
                                   className="print-btn print-btn-surface py-1.5 px-2 rounded-sm text-xs"
                                 >
                                   Regenerate

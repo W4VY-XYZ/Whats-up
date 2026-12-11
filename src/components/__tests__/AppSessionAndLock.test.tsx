@@ -815,11 +815,17 @@ describe('Task 6: AppSessionContext, OnboardingScreen, LockScreen & MigrationMod
             eq: async () => ({ error: null }),
           }),
         }),
-        select: () => ({
-          eq: () => ({
-            order: async () => {
+        select: () => {
+          const builder = {
+            eq: () => builder,
+            gt: () => builder,
+            order: () => builder,
+            range: () => builder,
+            then: async <TResult1 = unknown>(
+              onfulfilled?: (value: { data: unknown[]; error: null }) => TResult1 | PromiseLike<TResult1>,
+            ) => {
               await new Promise((resolve) => setTimeout(resolve, 120));
-              return {
+              const res = {
                 data: [
                   {
                     id: 'remote-resurrect-1',
@@ -837,9 +843,11 @@ describe('Task 6: AppSessionContext, OnboardingScreen, LockScreen & MigrationMod
                 ],
                 error: null,
               };
+              return Promise.resolve(res).then(onfulfilled);
             },
-          }),
-        }),
+          };
+          return builder;
+        },
       }),
     } as unknown as SupabaseClient;
 
@@ -941,5 +949,409 @@ describe('Task 6: AppSessionContext, OnboardingScreen, LockScreen & MigrationMod
 
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: '1' })).toBeEnabled();
+  });
+
+  it('signOutCleanly aborts an in-flight background triggerSync even when hasPending is false and prevents entry/lastSyncedAt resurrection', async () => {
+    const testDb = makeTestDb();
+    await updateDeviceSettings(
+      { mode: 'cloud', lastSignedInUserId: 'user_bg_signout' },
+      testDb,
+    );
+
+    let signalSelectStarted!: () => void;
+    let releaseSelect!: () => void;
+    const selectStarted = new Promise<void>((resolve) => {
+      signalSelectStarted = resolve;
+    });
+    const selectGate = new Promise<void>((resolve) => {
+      releaseSelect = resolve;
+    });
+
+    const slowBgSupabase = {
+      storage: {
+        from: () => ({
+          upload: async () => ({ error: null }),
+          remove: async () => ({ error: null }),
+          download: async () => ({ data: null, error: null }),
+          list: async () => ({ data: [], error: null }),
+        }),
+      },
+      from: () => ({
+        upsert: async () => ({ error: null }),
+        update: () => ({ eq: () => ({ eq: async () => ({ error: null }) }) }),
+        select: () => {
+          const builder = {
+            eq: () => builder,
+            gt: () => builder,
+            order: () => builder,
+            range: () => builder,
+            then: async <TResult1 = unknown>(
+              onfulfilled?: (value: { data: unknown[]; error: null }) => TResult1 | PromiseLike<TResult1>,
+            ) => {
+              signalSelectStarted();
+              await selectGate;
+              return Promise.resolve({
+                data: [
+                  {
+                    id: 'bg-resurrect-1',
+                    user_id: 'user_bg_signout',
+                    title: 'Background Pull Should Not Resurrect',
+                    mood: 'chill',
+                    text: 'Late pull payload',
+                    audio_path: null,
+                    audio_mime: null,
+                    audio_duration_sec: null,
+                    created_at: '2026-12-10T12:00:00.000Z',
+                    updated_at: '2026-12-10T12:00:00.000Z',
+                    deleted_at: null,
+                  },
+                ],
+                error: null,
+              }).then(onfulfilled);
+            },
+          };
+          return builder;
+        },
+      }),
+    } as unknown as SupabaseClient;
+
+    const adapter = makeAdapter({
+      isLoaded: true,
+      isSignedIn: true,
+      userId: 'user_bg_signout',
+    });
+
+    function BgSignOutProbe() {
+      const { signOutCleanly, mode, isSyncing } = useAppSession();
+      return (
+        <div>
+          <span data-testid="bg-mode">{mode}</span>
+          <span data-testid="bg-syncing">{String(isSyncing)}</span>
+          <button type="button" onClick={() => void signOutCleanly()}>
+            Sign Out Bg
+          </button>
+        </div>
+      );
+    }
+
+    const user = userEvent.setup();
+    render(
+      <AppSessionProvider
+        database={testDb}
+        clerkAdapter={adapter}
+        supabaseClientFactory={() => slowBgSupabase}
+        signOutSyncTimeoutMs={20}
+      >
+        <BgSignOutProbe />
+      </AppSessionProvider>,
+    );
+
+    // Wait for automatic boot background triggerSync to enter remote select
+    await selectStarted;
+    expect(screen.getByTestId('bg-syncing').textContent).toBe('true');
+
+    // Sign out cleanly while there are NO pending entries (hasPending === false)
+    await user.click(screen.getByRole('button', { name: 'Sign Out Bg' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('bg-mode').textContent).toBe('unset');
+    });
+
+    // Release the slow remote pull after sign-out finished
+    releaseSelect();
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    });
+
+    expect(await listActiveEntries('user_bg_signout', testDb)).toHaveLength(0);
+    const saved = await getDeviceSettings(testDb);
+    expect(saved.lastSyncedAt.user_bg_signout).toBeUndefined();
+    expect(saved.mode).toBe('unset');
+  });
+
+  it('eraseDeviceData aborts an in-flight background triggerSync and prevents entry/lastSyncedAt resurrection', async () => {
+    const testDb = makeTestDb();
+    await updateDeviceSettings(
+      { mode: 'cloud', lastSignedInUserId: 'user_bg_erase' },
+      testDb,
+    );
+
+    let signalSelectStarted!: () => void;
+    let releaseSelect!: () => void;
+    const selectStarted = new Promise<void>((resolve) => {
+      signalSelectStarted = resolve;
+    });
+    const selectGate = new Promise<void>((resolve) => {
+      releaseSelect = resolve;
+    });
+
+    const slowEraseSupabase = {
+      storage: {
+        from: () => ({
+          upload: async () => ({ error: null }),
+          remove: async () => ({ error: null }),
+          download: async () => ({ data: null, error: null }),
+          list: async () => ({ data: [], error: null }),
+        }),
+      },
+      from: () => ({
+        upsert: async () => ({ error: null }),
+        update: () => ({ eq: () => ({ eq: async () => ({ error: null }) }) }),
+        select: () => {
+          const builder = {
+            eq: () => builder,
+            gt: () => builder,
+            order: () => builder,
+            range: () => builder,
+            then: async <TResult1 = unknown>(
+              onfulfilled?: (value: { data: unknown[]; error: null }) => TResult1 | PromiseLike<TResult1>,
+            ) => {
+              signalSelectStarted();
+              await selectGate;
+              return Promise.resolve({
+                data: [
+                  {
+                    id: 'erase-resurrect-1',
+                    user_id: 'user_bg_erase',
+                    title: 'Should Not Resurrect After Erase',
+                    mood: 'sad',
+                    text: 'Late pull payload',
+                    audio_path: null,
+                    audio_mime: null,
+                    audio_duration_sec: null,
+                    created_at: '2026-12-10T12:00:00.000Z',
+                    updated_at: '2026-12-10T12:00:00.000Z',
+                    deleted_at: null,
+                  },
+                ],
+                error: null,
+              }).then(onfulfilled);
+            },
+          };
+          return builder;
+        },
+      }),
+    } as unknown as SupabaseClient;
+
+    const adapter = makeAdapter({
+      isLoaded: true,
+      isSignedIn: true,
+      userId: 'user_bg_erase',
+    });
+
+    function EraseProbe() {
+      const { eraseDeviceData, mode } = useAppSession();
+      return (
+        <div>
+          <span data-testid="erase-mode">{mode}</span>
+          <button type="button" onClick={() => void eraseDeviceData()}>
+            Erase Device
+          </button>
+        </div>
+      );
+    }
+
+    const user = userEvent.setup();
+    render(
+      <AppSessionProvider
+        database={testDb}
+        clerkAdapter={adapter}
+        supabaseClientFactory={() => slowEraseSupabase}
+        signOutSyncTimeoutMs={20}
+      >
+        <EraseProbe />
+      </AppSessionProvider>,
+    );
+
+    await selectStarted;
+    await user.click(screen.getByRole('button', { name: 'Erase Device' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('erase-mode').textContent).toBe('unset');
+    });
+
+    releaseSelect();
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    });
+
+    expect(await listActiveEntries('user_bg_erase', testDb)).toHaveLength(0);
+    const saved = await getDeviceSettings(testDb);
+    expect(saved.lastSyncedAt.user_bg_erase).toBeUndefined();
+    expect(saved.mode).toBe('unset');
+  });
+
+  it('triggers cloud sync on visibilitychange when refocused and lightly throttles bursts under 2 seconds', async () => {
+    const testDb = makeTestDb();
+    await updateDeviceSettings(
+      { mode: 'cloud', lastSignedInUserId: 'user_vis' },
+      testDb,
+    );
+
+    let selectCount = 0;
+    const mockSupabase = {
+      storage: {
+        from: () => ({
+          upload: async () => ({ error: null }),
+          remove: async () => ({ error: null }),
+          download: async () => ({ data: null, error: null }),
+          list: async () => ({ data: [], error: null }),
+        }),
+      },
+      from: () => ({
+        upsert: async () => ({ error: null }),
+        update: () => ({ eq: () => ({ eq: async () => ({ error: null }) }) }),
+        select: () => {
+          const builder = {
+            eq: () => builder,
+            gt: () => builder,
+            order: () => builder,
+            range: () => builder,
+            then: async <TResult1 = unknown>(
+              onfulfilled?: (value: { data: unknown[]; error: null }) => TResult1 | PromiseLike<TResult1>,
+            ) => {
+              selectCount += 1;
+              return Promise.resolve({ data: [], error: null }).then(onfulfilled);
+            },
+          };
+          return builder;
+        },
+      }),
+    } as unknown as SupabaseClient;
+
+    let fakeNowMs = 1_700_000_000_000;
+    const dateNowSpy = vi.spyOn(Date, 'now').mockImplementation(() => fakeNowMs);
+
+    const visibilityDescriptor = Object.getOwnPropertyDescriptor(
+      document,
+      'visibilityState',
+    );
+    let currentVisibility: DocumentVisibilityState = 'visible';
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => currentVisibility,
+    });
+
+    try {
+      const adapter = makeAdapter({
+        isLoaded: true,
+        isSignedIn: true,
+        userId: 'user_vis',
+      });
+
+      render(
+        <AppSessionProvider
+          database={testDb}
+          clerkAdapter={adapter}
+          supabaseClientFactory={() => mockSupabase}
+        >
+          <SessionProbe />
+        </AppSessionProvider>,
+      );
+
+      // Wait for initial boot sync
+      await waitFor(() => {
+        expect(selectCount).toBe(1);
+      });
+
+      // Hidden transition does not trigger sync
+      fakeNowMs += 5_000;
+      currentVisibility = 'hidden';
+      await act(async () => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      expect(selectCount).toBe(1);
+
+      // Focus after > 2s triggers sync
+      currentVisibility = 'visible';
+      await act(async () => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      await waitFor(() => {
+        expect(selectCount).toBe(2);
+      });
+
+      // Rapid refocus < 2s later is throttled
+      fakeNowMs += 500;
+      await act(async () => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      expect(selectCount).toBe(2);
+
+      // Refocus >= 2s later triggers another sync
+      fakeNowMs += 2_000;
+      await act(async () => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      await waitFor(() => {
+        expect(selectCount).toBe(3);
+      });
+    } finally {
+      dateNowSpy.mockRestore();
+      if (visibilityDescriptor) {
+        Object.defineProperty(document, 'visibilityState', visibilityDescriptor);
+      } else {
+        delete (document as unknown as Record<string, unknown>).visibilityState;
+      }
+    }
+  });
+
+  it('LockScreen ignores modifier digit/backspace shortcuts and closes Forgot PIN modal on Escape', async () => {
+    const testDb = makeTestDb();
+    await updateDeviceSettings({ mode: 'device_only' }, testDb);
+    await setupPinLock(
+      {
+        pin: '1234',
+        idleTimeoutMs: 60_000,
+        recovery: { type: 'code', code: 'WXYZ-2345-ABCD' },
+      },
+      testDb,
+    );
+
+    const user = userEvent.setup();
+    render(
+      <AppSessionProvider
+        database={testDb}
+        supabaseClientFactory={noSupabase}
+        clerkAdapter={makeAdapter()}
+      >
+        <LockScreen />
+      </AppSessionProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '1' })).toBeEnabled();
+    });
+
+    // Modifier shortcuts (Ctrl+1, Meta+2, Alt+3) must not append digits
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', ctrlKey: true }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '2', metaKey: true }));
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '3', altKey: true }));
+    });
+    expect(
+      screen.getByLabelText(/Entered 0 of up to 6 PIN digits/i),
+    ).toBeInTheDocument();
+
+    // Normal digit followed by Alt+Backspace must not delete digit
+    await user.keyboard('1');
+    expect(
+      screen.getByLabelText(/Entered 1 of up to 6 PIN digits/i),
+    ).toBeInTheDocument();
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Backspace', altKey: true }),
+      );
+    });
+    expect(
+      screen.getByLabelText(/Entered 1 of up to 6 PIN digits/i),
+    ).toBeInTheDocument();
+
+    // Open Forgot PIN modal and close it via Escape
+    await user.click(screen.getByRole('button', { name: /Forgot PIN/i }));
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+
+    await user.keyboard('{Escape}');
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
   });
 });

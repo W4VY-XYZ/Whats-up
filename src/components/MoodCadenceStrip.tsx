@@ -146,7 +146,7 @@ export function MoodCadenceStrip({
                   backgroundColor: moodOption
                     ? moodOption.tint
                     : 'var(--bg-alt)',
-                  color: moodOption ? '#FFFDF8' : 'var(--ink-muted)',
+                  color: moodOption ? moodOption.onTint : 'var(--ink-muted)',
                   opacity: moodOption ? 1 : 0.65,
                 }}
               >

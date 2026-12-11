@@ -47,6 +47,104 @@ import type { AppMode, DeviceSettings } from '../types/journal';
 const SIGN_IN_UPGRADE_STORAGE_KEY = 'whats-up-pending-cloud-upgrade';
 const DEFAULT_SYNC_DEBOUNCE_MS = 1500;
 const DEFAULT_SIGNOUT_SYNC_TIMEOUT_MS = 3000;
+const VISIBILITY_SYNC_THROTTLE_MS = 2000;
+
+interface ActiveSyncRecord {
+  userId: string;
+  gen: number;
+  controller: AbortController;
+  promise: Promise<SyncResult | null>;
+}
+
+async function clearUsersCloudCachesAndSyncCursor(
+  userIds: string[],
+  database: WhatsUpDatabase,
+): Promise<void> {
+  for (const userId of userIds) {
+    await clearUserCloudCache(userId, database);
+  }
+  const latestSettings = await getDeviceSettings(database);
+  let changed = false;
+  const nextLastSyncedAt = { ...latestSettings.lastSyncedAt };
+  for (const userId of userIds) {
+    if (Object.prototype.hasOwnProperty.call(nextLastSyncedAt, userId)) {
+      delete nextLastSyncedAt[userId];
+      changed = true;
+    }
+  }
+  if (changed) {
+    await updateDeviceSettings({ lastSyncedAt: nextLastSyncedAt }, database);
+  }
+}
+
+async function abortAndAwaitActiveSyncs(
+  records: ActiveSyncRecord[],
+  timeoutMs: number,
+): Promise<Promise<unknown>[]> {
+  if (records.length === 0) {
+    return [];
+  }
+  for (const record of records) {
+    record.controller.abort();
+  }
+  const tracked = records.map((record) => {
+    let settled = false;
+    const promise = record.promise.finally(() => {
+      settled = true;
+    });
+    return { promise, isSettled: () => settled };
+  });
+
+  let timeoutId: number | null = null;
+  try {
+    await Promise.race([
+      Promise.allSettled(tracked.map((item) => item.promise)),
+      new Promise<void>((resolve) => {
+        timeoutId = window.setTimeout(resolve, Math.max(0, timeoutMs));
+      }),
+    ]);
+  } finally {
+    if (timeoutId !== null) {
+      window.clearTimeout(timeoutId);
+    }
+  }
+
+  return tracked
+    .filter((item) => !item.isSettled())
+    .map((item) => item.promise);
+}
+
+function scheduleDelayedCacheCleanup(params: {
+  unsettledPromises: Promise<unknown>[];
+  userIds: string[];
+  expectedGeneration: number;
+  sessionGenerationRef: { current: number };
+  database: WhatsUpDatabase;
+}): void {
+  const {
+    unsettledPromises,
+    userIds,
+    expectedGeneration,
+    sessionGenerationRef,
+    database,
+  } = params;
+  if (unsettledPromises.length === 0 || userIds.length === 0) {
+    return;
+  }
+  void Promise.allSettled(unsettledPromises).finally(async () => {
+    if (
+      sessionGenerationRef.current !== expectedGeneration ||
+      !database.isOpen()
+    ) {
+      return;
+    }
+    try {
+      await clearUsersCloudCachesAndSyncCursor(userIds, database);
+    } catch {
+      // Ignore cleanup errors if database was closed or deleted.
+    }
+  });
+}
 
 const REVERIFICATION_HINT = {
   clerk_error: {
@@ -196,11 +294,16 @@ export function AppSessionProvider({
   const isMountedRef = useRef<boolean>(true);
   const suppressedAutoCloudUserRef = useRef<string | null>(null);
   const sessionGenerationRef = useRef<number>(0);
+  const activeSyncsRef = useRef<Set<ActiveSyncRecord>>(new Set());
+  const lastSyncCompletedAtRef = useRef<number>(0);
 
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
+      for (const record of activeSyncsRef.current) {
+        record.controller.abort();
+      }
     };
   }, []);
 
@@ -285,6 +388,7 @@ export function AppSessionProvider({
 
       if (shouldActivateCloud) {
         sessionGenerationRef.current += 1;
+        lastSyncCompletedAtRef.current = 0;
         pendingUpgradeRef.current = false;
         writePendingUpgradeFlag(false);
         void setAppMode('cloud', signedInUserId, database).then((updated) => {
@@ -459,27 +563,68 @@ export function AppSessionProvider({
       return null;
     }
 
+    const syncGen = sessionGenerationRef.current;
+    const controller = new AbortController();
+    const syncRecord: ActiveSyncRecord = {
+      userId: activeUserId,
+      gen: syncGen,
+      controller,
+      promise: Promise.resolve(null),
+    };
+    activeSyncsRef.current.add(syncRecord);
+
     setIsSyncing(true);
     setLastSyncError(null);
-    try {
-      const result = await runSync({
-        userId: activeUserId,
-        supabase,
-        database,
-      });
-      if (result.errors.length > 0) {
-        setLastSyncError(result.errors[0]);
+
+    const syncPromise = (async (): Promise<SyncResult | null> => {
+      try {
+        const result = await runSync({
+          userId: activeUserId,
+          supabase,
+          database,
+          signal: controller.signal,
+        });
+        if (
+          controller.signal.aborted ||
+          sessionGenerationRef.current !== syncGen ||
+          !isMountedRef.current
+        ) {
+          return result;
+        }
+        lastSyncCompletedAtRef.current = Date.now();
+        if (result.errors.length > 0) {
+          setLastSyncError(result.errors[0]);
+        }
+        await refreshSettings();
+        if (sessionGenerationRef.current !== syncGen || !isMountedRef.current) {
+          return result;
+        }
+        setEntriesVersion((prev) => prev + 1);
+        return result;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (
+          !controller.signal.aborted &&
+          sessionGenerationRef.current === syncGen &&
+          isMountedRef.current
+        ) {
+          lastSyncCompletedAtRef.current = Date.now();
+          setLastSyncError(message);
+        }
+        return { pushed: 0, pulled: 0, errors: [message] };
+      } finally {
+        activeSyncsRef.current.delete(syncRecord);
+        if (isMountedRef.current && sessionGenerationRef.current === syncGen) {
+          const stillSyncingThisGen = Array.from(activeSyncsRef.current).some(
+            (item) => item.gen === syncGen,
+          );
+          setIsSyncing(stillSyncingThisGen);
+        }
       }
-      await refreshSettings();
-      setEntriesVersion((prev) => prev + 1);
-      return result;
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      setLastSyncError(message);
-      return { pushed: 0, pulled: 0, errors: [message] };
-    } finally {
-      setIsSyncing(false);
-    }
+    })();
+
+    syncRecord.promise = syncPromise;
+    return syncPromise;
   }, [
     activeUserId,
     database,
@@ -520,6 +665,58 @@ export function AppSessionProvider({
     isOnline,
     isUnlocked,
     settings.mode,
+    triggerSync,
+  ]);
+
+  // Trigger cloud sync when tab regains focus (visibilitychange), lightly throttled
+  useEffect(() => {
+    if (
+      !settingsLoaded ||
+      settings.mode !== 'cloud' ||
+      !activeUserId ||
+      !isOnline ||
+      !isUnlocked ||
+      !clerkAdapter.isSignedIn
+    ) {
+      return;
+    }
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') {
+        return;
+      }
+      const pinConfig = settings.pinConfig;
+      if (
+        pinConfig?.enabled &&
+        pinConfig.idleTimeoutMs > 0 &&
+        Date.now() - lastActivityAtRef.current >= pinConfig.idleTimeoutMs
+      ) {
+        return;
+      }
+      if (activeSyncsRef.current.size > 0) {
+        return;
+      }
+      if (
+        Date.now() - lastSyncCompletedAtRef.current <
+        VISIBILITY_SYNC_THROTTLE_MS
+      ) {
+        return;
+      }
+      void triggerSync();
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [
+    activeUserId,
+    clerkAdapter.isSignedIn,
+    isOnline,
+    isUnlocked,
+    settings.mode,
+    settings.pinConfig,
+    settingsLoaded,
     triggerSync,
   ]);
 
@@ -674,93 +871,105 @@ export function AppSessionProvider({
       }
 
       const signOutGen = ++sessionGenerationRef.current;
+      lastSyncCompletedAtRef.current = 0;
+      setIsSyncing(false);
       if (userIdToClear) {
         suppressedAutoCloudUserRef.current = userIdToClear;
       }
 
-    let inFlightSyncPromise: Promise<unknown> | null = null;
-    let syncSettled = true;
+      const deadline = Date.now() + signOutSyncTimeoutMs;
+      const activeRecords = Array.from(activeSyncsRef.current);
+      const usersToClearSet = new Set<string>();
+      if (userIdToClear) {
+        usersToClearSet.add(userIdToClear);
+      }
+      for (const record of activeRecords) {
+        usersToClearSet.add(record.userId);
+      }
+      const usersToClear = Array.from(usersToClearSet);
 
-    if (userIdToClear && isOnline && clerkAdapterRef.current.isSignedIn) {
-      const hasPending = (await database.entries.toArray()).some(
-        (entry) =>
-          entry.userId === userIdToClear &&
-          (entry.syncStatus === 'pending_upsert' ||
-            entry.syncStatus === 'pending_delete' ||
-            entry.syncStatus === 'error'),
+      const unsettledPromises = await abortAndAwaitActiveSyncs(
+        activeRecords,
+        Math.max(0, deadline - Date.now()),
       );
-      if (hasPending) {
-        const supabase = getSupabaseClient();
-        if (supabase) {
-          syncSettled = false;
-          inFlightSyncPromise = runSync({
-            userId: userIdToClear,
-            supabase,
-            database,
-          }).finally(() => {
-            syncSettled = true;
-          });
 
-          let timeoutId: number | null = null;
-          try {
-            await Promise.race([
-              inFlightSyncPromise,
-              new Promise<void>((resolve) => {
-                timeoutId = window.setTimeout(resolve, signOutSyncTimeoutMs);
-              }),
-            ]);
-          } catch {
-            // Proceed with local sign-out cleanup even if final pre-signout sync fails.
-          } finally {
-            if (timeoutId !== null) {
-              window.clearTimeout(timeoutId);
+      if (
+        unsettledPromises.length === 0 &&
+        userIdToClear &&
+        isOnline &&
+        clerkAdapterRef.current.isSignedIn
+      ) {
+        const hasPending = (await database.entries.toArray()).some(
+          (entry) =>
+            entry.userId === userIdToClear &&
+            (entry.syncStatus === 'pending_upsert' ||
+              entry.syncStatus === 'pending_delete' ||
+              entry.syncStatus === 'error'),
+        );
+        if (hasPending) {
+          const supabase = getSupabaseClient();
+          if (supabase) {
+            const preSignOutController = new AbortController();
+            let preSignOutSettled = false;
+            const preSignOutRecord: ActiveSyncRecord = {
+              userId: userIdToClear,
+              gen: signOutGen,
+              controller: preSignOutController,
+              promise: Promise.resolve(null),
+            };
+            activeSyncsRef.current.add(preSignOutRecord);
+            const preSignOutPromise = runSync({
+              userId: userIdToClear,
+              supabase,
+              database,
+              signal: preSignOutController.signal,
+            }).finally(() => {
+              preSignOutSettled = true;
+              activeSyncsRef.current.delete(preSignOutRecord);
+            });
+            preSignOutRecord.promise = preSignOutPromise;
+
+            const remainingMs = Math.max(0, deadline - Date.now());
+            let timeoutId: number | null = null;
+            try {
+              await Promise.race([
+                preSignOutPromise,
+                new Promise<void>((resolve) => {
+                  timeoutId = window.setTimeout(resolve, remainingMs);
+                }),
+              ]);
+            } catch {
+              // Proceed with local sign-out cleanup even if final pre-signout sync fails.
+            } finally {
+              if (timeoutId !== null) {
+                window.clearTimeout(timeoutId);
+              }
+            }
+
+            if (!preSignOutSettled) {
+              preSignOutController.abort();
+              unsettledPromises.push(preSignOutPromise);
             }
           }
         }
       }
-    }
 
-    try {
-      await clerkAdapterRef.current.signOut();
-    } catch {
-      // Offline or Clerk failure must never block local sign-out cleanup.
-    }
-
-    if (userIdToClear) {
-      await clearUserCloudCache(userIdToClear, database);
-
-      if (inFlightSyncPromise && !syncSettled) {
-        void inFlightSyncPromise
-          .catch(() => undefined)
-          .finally(async () => {
-            if (
-              sessionGenerationRef.current !== signOutGen ||
-              !database.isOpen()
-            ) {
-              return;
-            }
-            try {
-              await clearUserCloudCache(userIdToClear, database);
-              const latestSettings = await getDeviceSettings(database);
-              if (
-                Object.prototype.hasOwnProperty.call(
-                  latestSettings.lastSyncedAt,
-                  userIdToClear,
-                )
-              ) {
-                const nextLastSyncedAt = { ...latestSettings.lastSyncedAt };
-                delete nextLastSyncedAt[userIdToClear];
-                await updateDeviceSettings(
-                  { lastSyncedAt: nextLastSyncedAt },
-                  database,
-                );
-              }
-            } catch {
-              // Ignore cleanup errors if database was closed or deleted.
-            }
-          });
+      try {
+        await clerkAdapterRef.current.signOut();
+      } catch {
+        // Offline or Clerk failure must never block local sign-out cleanup.
       }
-    }
+
+      if (usersToClear.length > 0) {
+        await clearUsersCloudCachesAndSyncCursor(usersToClear, database);
+        scheduleDelayedCacheCleanup({
+          unsettledPromises,
+          userIds: usersToClear,
+          expectedGeneration: signOutGen,
+          sessionGenerationRef,
+          database,
+        });
+      }
 
     supabaseClientRef.current = null;
     supabaseUserIdRef.current = null;
@@ -857,7 +1066,27 @@ export function AppSessionProvider({
       window.clearTimeout(debounceTimerRef.current);
       debounceTimerRef.current = null;
     }
-    sessionGenerationRef.current += 1;
+    const eraseGen = ++sessionGenerationRef.current;
+    lastSyncCompletedAtRef.current = 0;
+    setIsSyncing(false);
+
+    const activeRecords = Array.from(activeSyncsRef.current);
+    const usersToClearSet = new Set<string>();
+    const candidateUserId =
+      activeUserId ?? settings.lastSignedInUserId ?? clerkAdapterRef.current.userId;
+    if (candidateUserId) {
+      usersToClearSet.add(candidateUserId);
+    }
+    for (const record of activeRecords) {
+      usersToClearSet.add(record.userId);
+    }
+    const usersToClear = Array.from(usersToClearSet);
+
+    const unsettledPromises = await abortAndAwaitActiveSyncs(
+      activeRecords,
+      signOutSyncTimeoutMs,
+    );
+
     if (clerkAdapterRef.current.isSignedIn) {
       suppressedAutoCloudUserRef.current = clerkAdapterRef.current.userId;
       try {
@@ -867,6 +1096,13 @@ export function AppSessionProvider({
       }
     }
     await clearAllDeviceData(database);
+    scheduleDelayedCacheCleanup({
+      unsettledPromises,
+      userIds: usersToClear,
+      expectedGeneration: eraseGen,
+      sessionGenerationRef,
+      database,
+    });
     supabaseClientRef.current = null;
     supabaseUserIdRef.current = null;
     migrationDismissedForUserRef.current = null;
@@ -882,7 +1118,13 @@ export function AppSessionProvider({
     setLastSyncError(null);
     await refreshSettings();
     setEntriesVersion((prev) => prev + 1);
-  }, [database, refreshSettings]);
+  }, [
+    activeUserId,
+    database,
+    refreshSettings,
+    settings.lastSignedInUserId,
+    signOutSyncTimeoutMs,
+  ]);
 
   const deleteCloudData = useCallback(async () => {
     if (!activeUserId) {

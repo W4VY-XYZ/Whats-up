@@ -48,6 +48,7 @@ function createFakeSupabase(options: FakeSupabaseOptions = {}) {
   const upsertCalls: RemoteRow[] = [];
   const updateCalls: Array<{ id: string; patch: Partial<RemoteRow> }> = [];
   const deleteCalls: string[] = [];
+  const rangeCalls: Array<{ from: number; to: number }> = [];
 
   const client = {
     from(table: string) {
@@ -110,7 +111,12 @@ function createFakeSupabase(options: FakeSupabaseOptions = {}) {
           return builder;
         },
         select(_cols?: string) {
-          const filters: { user_id?: string; gtUpdatedAt?: string } = {};
+          const filters: {
+            user_id?: string;
+            gtUpdatedAt?: string;
+            orders: Array<{ col: keyof RemoteRow; ascending: boolean }>;
+            range?: { from: number; to: number };
+          } = { orders: [] };
           const builder = {
             eq(col: string, val: string) {
               if (col === 'user_id') {
@@ -124,7 +130,15 @@ function createFakeSupabase(options: FakeSupabaseOptions = {}) {
               }
               return builder;
             },
-            order() {
+            order(col: keyof RemoteRow, opts?: { ascending?: boolean }) {
+              filters.orders.push({
+                col,
+                ascending: opts?.ascending !== false,
+              });
+              return builder;
+            },
+            range(from: number, to: number) {
+              filters.range = { from, to };
               return builder;
             },
             async then<TResult1 = { data: RemoteRow[]; error: null }>(
@@ -134,10 +148,32 @@ function createFakeSupabase(options: FakeSupabaseOptions = {}) {
                 await options.onSelectRows();
               }
               const gtMs = filters.gtUpdatedAt ? Date.parse(filters.gtUpdatedAt) : null;
-              const matched = Array.from(rows.values())
+              let matched = Array.from(rows.values())
                 .filter((row) => (!filters.user_id || row.user_id === filters.user_id))
                 .filter((row) => gtMs === null || Date.parse(row.updated_at) > gtMs)
                 .map((row) => ({ ...row }));
+
+              if (filters.orders.length > 0) {
+                matched.sort((a, b) => {
+                  for (const ord of filters.orders) {
+                    const av = String(a[ord.col] ?? '');
+                    const bv = String(b[ord.col] ?? '');
+                    const cmp =
+                      ord.col === 'updated_at'
+                        ? Date.parse(av) - Date.parse(bv) || av.localeCompare(bv)
+                        : av.localeCompare(bv);
+                    if (cmp !== 0) {
+                      return ord.ascending ? cmp : -cmp;
+                    }
+                  }
+                  return 0;
+                });
+              }
+
+              if (filters.range) {
+                rangeCalls.push({ ...filters.range });
+                matched = matched.slice(filters.range.from, filters.range.to + 1);
+              }
               return Promise.resolve({ data: matched, error: null }).then(onfulfilled);
             },
           };
@@ -195,6 +231,7 @@ function createFakeSupabase(options: FakeSupabaseOptions = {}) {
     upsertCalls,
     updateCalls,
     deleteCalls,
+    rangeCalls,
   };
 }
 
@@ -967,5 +1004,348 @@ describe('supabaseClient & syncEngine', () => {
 
     const settings = await getDeviceSettings(testDb);
     expect(settings.lastSyncedAt.user_1).toBe('2026-12-10T10:00:00.100Z');
+  });
+
+  it('downloadRemoteAudio skips audioBlobs write and does not re-link audioLocalKey if audio was removed or replaced mid-download', async () => {
+    const testDb = makeTestDb();
+    const entryId = crypto.randomUUID();
+    const storagePath = `user_1/${entryId}.mp3`;
+    const remoteBlob = new Blob([new Uint8Array([1, 2, 3, 4])], {
+      type: 'audio/mpeg',
+    });
+
+    await testDb.entries.put({
+      id: entryId,
+      userId: 'user_1',
+      title: 'Audio Removal Race',
+      mood: 'chill',
+      text: 'Audio removed before download completes',
+      hasAudio: true,
+      audioLocalKey: null,
+      uploadedAudioKey: null,
+      audioStoragePath: storagePath,
+      audioMime: 'audio/mpeg',
+      audioDurationSec: 8,
+      createdAt: '2026-12-10T10:00:00.000Z',
+      updatedAt: '2026-12-10T10:00:00.000Z',
+      deletedAt: null,
+      syncStatus: 'synced',
+      syncError: null,
+    });
+
+    let signalDownloadStarted!: () => void;
+    let releaseDownload!: () => void;
+    const downloadStarted = new Promise<void>((resolve) => {
+      signalDownloadStarted = resolve;
+    });
+    const downloadGate = new Promise<void>((resolve) => {
+      releaseDownload = resolve;
+    });
+
+    const racingSupabase = {
+      storage: {
+        from: () => ({
+          download: async () => {
+            signalDownloadStarted();
+            await downloadGate;
+            return { data: remoteBlob, error: null };
+          },
+        }),
+      },
+    } as unknown as SupabaseClient;
+
+    const downloadPromise = downloadRemoteAudio({
+      audioPath: storagePath,
+      entryId,
+      mime: 'audio/mpeg',
+      durationSec: 8,
+      supabase: racingSupabase,
+      database: testDb,
+    });
+
+    await downloadStarted;
+    await updateEntry(entryId, { audio: null }, testDb);
+    releaseDownload();
+    await downloadPromise;
+
+    const entryAfterRemove = await testDb.entries.get(entryId);
+    expect(entryAfterRemove?.hasAudio).toBe(false);
+    expect(entryAfterRemove?.audioLocalKey).toBeNull();
+    expect(await testDb.audioBlobs.count()).toBe(0);
+
+    // Also test replacement race: new local recording must not be overwritten
+    const entryId2 = crypto.randomUUID();
+    const storagePath2 = `user_1/${entryId2}.mp3`;
+    await testDb.entries.put({
+      id: entryId2,
+      userId: 'user_1',
+      title: 'Audio Replace Race',
+      mood: 'happy',
+      text: 'Replaced while downloading',
+      hasAudio: true,
+      audioLocalKey: null,
+      uploadedAudioKey: null,
+      audioStoragePath: storagePath2,
+      audioMime: 'audio/mpeg',
+      audioDurationSec: 5,
+      createdAt: '2026-12-10T10:00:00.000Z',
+      updatedAt: '2026-12-10T10:00:00.000Z',
+      deletedAt: null,
+      syncStatus: 'synced',
+      syncError: null,
+    });
+
+    let signalDownload2Started!: () => void;
+    let releaseDownload2!: () => void;
+    const download2Started = new Promise<void>((resolve) => {
+      signalDownload2Started = resolve;
+    });
+    const download2Gate = new Promise<void>((resolve) => {
+      releaseDownload2 = resolve;
+    });
+
+    const racingSupabase2 = {
+      storage: {
+        from: () => ({
+          download: async () => {
+            signalDownload2Started();
+            await download2Gate;
+            return { data: remoteBlob, error: null };
+          },
+        }),
+      },
+    } as unknown as SupabaseClient;
+
+    const downloadPromise2 = downloadRemoteAudio({
+      audioPath: storagePath2,
+      entryId: entryId2,
+      mime: 'audio/mpeg',
+      durationSec: 5,
+      supabase: racingSupabase2,
+      database: testDb,
+    });
+
+    await download2Started;
+    const replacementBlob = new Blob([new Uint8Array([9, 9])], {
+      type: 'audio/mp4',
+    });
+    const replaced = await updateEntry(
+      entryId2,
+      { audio: { blob: replacementBlob, mime: 'audio/mp4', durationSec: 3 } },
+      testDb,
+    );
+    releaseDownload2();
+    await downloadPromise2;
+
+    const entryAfterReplace = await testDb.entries.get(entryId2);
+    expect(entryAfterReplace?.audioLocalKey).toBe(replaced.audioLocalKey);
+    expect(await testDb.audioBlobs.count()).toBe(1);
+  });
+
+  it('pushPendingUpsert persists audioStoragePath immediately after upload so upsert failure preserves it and subsequent delete removes the Storage file', async () => {
+    const testDb = makeTestDb();
+    const audioBlob = new Blob([new Uint8Array([1, 2, 3, 4])], {
+      type: 'audio/mpeg',
+    });
+    const entry = await createEntry(
+      {
+        userId: 'user_1',
+        title: 'Upload Then Fail Upsert',
+        mood: 'happy',
+        text: 'Storage succeeds, upsert fails',
+        audio: { blob: audioBlob, mime: 'audio/mpeg', durationSec: 7 },
+      },
+      testDb,
+    );
+
+    const baseFake = createFakeSupabase();
+    const originalFrom = baseFake.supabase.from.bind(baseFake.supabase);
+    let failUpsert = true;
+    const flakySupabase = {
+      ...baseFake.supabase,
+      from(table: string) {
+        const inner = originalFrom(table);
+        return {
+          ...inner,
+          async upsert(row: RemoteRow) {
+            if (failUpsert) {
+              return { data: null, error: { message: 'Postgres unavailable' } };
+            }
+            return inner.upsert(row);
+          },
+        };
+      },
+    } as unknown as SupabaseClient;
+
+    const firstSync = await runSync({
+      userId: 'user_1',
+      supabase: flakySupabase,
+      database: testDb,
+    });
+    expect(firstSync.pushed).toBe(0);
+    expect(firstSync.errors).toEqual(['Postgres unavailable']);
+
+    const expectedPath = `user_1/${entry.id}.mp3`;
+    expect(baseFake.storage.has(expectedPath)).toBe(true);
+
+    const erroredLocal = await testDb.entries.get(entry.id);
+    expect(erroredLocal?.syncStatus).toBe('error');
+    expect(erroredLocal?.audioStoragePath).toBe(expectedPath);
+    expect(erroredLocal?.uploadedAudioKey).toBe(entry.audioLocalKey);
+
+    // Subsequent delete before retry must remove the orphaned Storage file
+    failUpsert = false;
+    await softDeleteEntry(entry.id, testDb);
+    const deleteSync = await runSync({
+      userId: 'user_1',
+      supabase: flakySupabase,
+      database: testDb,
+    });
+    expect(deleteSync.errors).toEqual([]);
+    expect(deleteSync.pushed).toBe(1);
+    expect(baseFake.removeCalls).toContainEqual([expectedPath]);
+    expect(baseFake.storage.has(expectedPath)).toBe(false);
+    expect(await testDb.entries.get(entry.id)).toBeUndefined();
+  });
+
+  it('pushPendingUpsert cleans up uploaded Storage object immediately if entry is deleted while upload is in flight', async () => {
+    const testDb = makeTestDb();
+    const audioBlob = new Blob([new Uint8Array([5, 6, 7])], {
+      type: 'audio/mpeg',
+    });
+    const entry = await createEntry(
+      {
+        userId: 'user_1',
+        title: 'Deleted Mid-Upload',
+        mood: 'sad',
+        text: 'Delete while uploading',
+        audio: { blob: audioBlob, mime: 'audio/mpeg', durationSec: 4 },
+      },
+      testDb,
+    );
+
+    let signalUploadStarted!: () => void;
+    let releaseUpload!: () => void;
+    const uploadStarted = new Promise<void>((resolve) => {
+      signalUploadStarted = resolve;
+    });
+    const uploadGate = new Promise<void>((resolve) => {
+      releaseUpload = resolve;
+    });
+
+    const baseFake = createFakeSupabase();
+    const origStorageFrom = baseFake.supabase.storage.from.bind(
+      baseFake.supabase.storage,
+    );
+    const racingSupabase = {
+      ...baseFake.supabase,
+      storage: {
+        from(bucket: string) {
+          const inner = origStorageFrom(bucket);
+          return {
+            ...inner,
+            async upload(path: string, blob: Blob, opts?: { contentType?: string }) {
+              signalUploadStarted();
+              await uploadGate;
+              return inner.upload(path, blob, opts);
+            },
+          };
+        },
+      },
+    } as unknown as SupabaseClient;
+
+    const syncPromise = runSync({
+      userId: 'user_1',
+      supabase: racingSupabase,
+      database: testDb,
+    });
+
+    await uploadStarted;
+    await softDeleteEntry(entry.id, testDb);
+    releaseUpload();
+
+    const result = await syncPromise;
+    expect(result.errors).toEqual([]);
+    expect(result.pushed).toBe(0);
+    expect(baseFake.upsertCalls).toHaveLength(0);
+    expect(baseFake.removeCalls).toContainEqual([`user_1/${entry.id}.mp3`]);
+    expect(baseFake.storage.has(`user_1/${entry.id}.mp3`)).toBe(false);
+  });
+
+  it('pullRemoteUpdates paginates with .range() beyond 1,000 rows and respects AbortSignal', async () => {
+    const testDb = makeTestDb();
+    const totalRows = 2050;
+    const baseTimeMs = Date.parse('2026-12-01T00:00:00.000Z');
+    const initialRows: RemoteRow[] = Array.from(
+      { length: totalRows },
+      (_, i) => {
+        const ts = new Date(baseTimeMs + i * 1000).toISOString();
+        return {
+          id: `paged-entry-${String(i).padStart(4, '0')}`,
+          user_id: 'user_1',
+          title: `Entry ${i}`,
+          mood: 'chill',
+          text: `Body ${i}`,
+          audio_path: null,
+          audio_mime: null,
+          audio_duration_sec: null,
+          created_at: ts,
+          updated_at: ts,
+          deleted_at: null,
+        };
+      },
+    );
+
+    const fake = createFakeSupabase({ initialRows });
+    const result = await runSync({
+      userId: 'user_1',
+      supabase: fake.supabase,
+      database: testDb,
+    });
+
+    expect(result.errors).toEqual([]);
+    expect(result.pulled).toBe(totalRows);
+    expect(fake.rangeCalls).toEqual([
+      { from: 0, to: 999 },
+      { from: 1000, to: 1999 },
+      { from: 2000, to: 2999 },
+    ]);
+    expect(await testDb.entries.count()).toBe(totalRows);
+
+    // AbortSignal prevents persisting pulled entries or advancing lastSyncedAt
+    const abortDb = makeTestDb();
+    const controller = new AbortController();
+    let signalPullStarted!: () => void;
+    let releasePull!: () => void;
+    const pullStarted = new Promise<void>((resolve) => {
+      signalPullStarted = resolve;
+    });
+    const pullGate = new Promise<void>((resolve) => {
+      releasePull = resolve;
+    });
+
+    const abortFake = createFakeSupabase({
+      initialRows: initialRows.slice(0, 3),
+      async onSelectRows() {
+        signalPullStarted();
+        await pullGate;
+      },
+    });
+
+    const abortedSyncPromise = runSync({
+      userId: 'user_1',
+      supabase: abortFake.supabase,
+      database: abortDb,
+      signal: controller.signal,
+    });
+    await pullStarted;
+    controller.abort();
+    releasePull();
+
+    const abortedResult = await abortedSyncPromise;
+    expect(abortedResult.pulled).toBe(0);
+    expect(abortedResult.errors).toEqual([]);
+    expect(await abortDb.entries.count()).toBe(0);
+    expect((await getDeviceSettings(abortDb)).lastSyncedAt.user_1).toBeUndefined();
   });
 });

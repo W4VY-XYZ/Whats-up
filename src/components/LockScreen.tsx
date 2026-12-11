@@ -10,7 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import { motion } from 'motion/react';
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { useAppSession } from '../context/AppSessionContext';
 import { validatePinFormat } from '../lib/pinCrypto';
 
@@ -62,6 +62,16 @@ export function LockScreen() {
   const [clerkDisablePin, setClerkDisablePin] = useState(false);
   const [modalError, setModalError] = useState<string | null>(null);
   const [isModalBusy, setIsModalBusy] = useState(false);
+  const shakeTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (shakeTimerRef.current !== null) {
+        window.clearTimeout(shakeTimerRef.current);
+        shakeTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Sync persisted cooldown when settings reload
   useEffect(() => {
@@ -97,8 +107,12 @@ export function LockScreen() {
   const isCooldownActive = cooldownSeconds > 0;
 
   const triggerShake = useCallback(() => {
+    if (shakeTimerRef.current !== null) {
+      window.clearTimeout(shakeTimerRef.current);
+    }
     setIsShaking(true);
-    window.setTimeout(() => {
+    shakeTimerRef.current = window.setTimeout(() => {
+      shakeTimerRef.current = null;
       setIsShaking(false);
     }, 520);
   }, []);
@@ -162,13 +176,29 @@ export function LockScreen() {
     }
   }, [isCooldownActive, isVerifying, pin, triggerShake, unlockWithPin]);
 
-  // Keyboard digit entry when Forgot PIN modal is closed
-  useEffect(() => {
-    if (showForgotModal) {
+  const closeForgotModal = useCallback(() => {
+    if (isModalBusy) {
       return;
     }
+    setShowForgotModal(false);
+    setModalError(null);
+  }, [isModalBusy]);
 
+  // Keyboard digit entry when Forgot PIN modal is closed, Escape closes modal when open
+  useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (showForgotModal) {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          closeForgotModal();
+        }
+        return;
+      }
+
+      if (event.ctrlKey || event.metaKey || event.altKey) {
+        return;
+      }
+
       const target = event.target as HTMLElement | null;
       if (
         target &&
@@ -199,7 +229,14 @@ export function LockScreen() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleBackspace, handleClear, handleDigit, showForgotModal, submitPin]);
+  }, [
+    closeForgotModal,
+    handleBackspace,
+    handleClear,
+    handleDigit,
+    showForgotModal,
+    submitPin,
+  ]);
 
   const openForgotModal = () => {
     setActivePanel('secret');
@@ -210,14 +247,6 @@ export function LockScreen() {
     setClerkDisablePin(false);
     setModalError(null);
     setShowForgotModal(true);
-  };
-
-  const closeForgotModal = () => {
-    if (isModalBusy) {
-      return;
-    }
-    setShowForgotModal(false);
-    setModalError(null);
   };
 
   const handleSecretRecoverySubmit = async (event: FormEvent) => {

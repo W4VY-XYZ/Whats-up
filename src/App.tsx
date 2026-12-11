@@ -1,5 +1,5 @@
 import { AlertCircle, BookOpen, LogIn } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { ComposerCard } from './components/ComposerCard';
 import { EntryCard } from './components/EntryCard';
 import { EntryModal } from './components/EntryModal';
@@ -38,20 +38,32 @@ export function App() {
   const [openEntry, setOpenEntry] = useState<JournalEntry | null>(null);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
 
-  const loadEntries = useCallback(async () => {
-    const active = await listActiveEntries(activeUserId, database);
-    setEntries(active);
-    setOpenEntry((prev) =>
-      prev ? (active.find((item) => item.id === prev.id) ?? null) : null,
-    );
-  }, [activeUserId, database]);
-
   useEffect(() => {
-    if (isBooting || mode === 'unset' || !isUnlocked) {
+    if (mode === 'unset' || !isUnlocked) {
+      setEntries([]);
+      setOpenEntry(null);
+      setIsSettingsOpen(false);
       return;
     }
-    void loadEntries();
-  }, [entriesVersion, isBooting, isUnlocked, loadEntries, mode]);
+    if (isBooting) {
+      return;
+    }
+
+    let cancelled = false;
+    void listActiveEntries(activeUserId, database).then((active) => {
+      if (cancelled) {
+        return;
+      }
+      setEntries(active);
+      setOpenEntry((prev) =>
+        prev ? (active.find((item) => item.id === prev.id) ?? null) : null,
+      );
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeUserId, database, entriesVersion, isBooting, isUnlocked, mode]);
 
   const visibleEntries = useMemo(
     () =>

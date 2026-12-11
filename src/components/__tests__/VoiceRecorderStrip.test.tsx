@@ -513,4 +513,122 @@ describe('Task 7: VoiceRecorderStrip & AudioWaveformPlayer', () => {
     unmount();
     expect(URL.revokeObjectURL).toHaveBeenCalledTimes(2);
   });
+
+  it('AudioWaveformPlayer keeps aria-valuenow clamped at 0 when effectiveDuration is 0 and cancels pendingAutoPlay when seedKey changes', async () => {
+    const user = userEvent.setup();
+    const testDb = makeTestDb();
+    await setAppMode('cloud', 'user_1', testDb);
+
+    // 1. Duration 0 slider check
+    const zeroDurationAudio = {
+      blob: new Blob(['empty'], { type: 'audio/mpeg' }),
+      mime: 'audio/mpeg',
+      durationSec: 0,
+    };
+    const { unmount: unmountZero } = render(
+      <AudioWaveformPlayer previewAudio={zeroDurationAudio} />,
+    );
+    const zeroSlider = screen.getByRole('slider', {
+      name: /audio playback position/i,
+    });
+    expect(zeroSlider).toHaveAttribute('aria-valuemax', '0');
+    expect(zeroSlider).toHaveAttribute('aria-valuenow', '0');
+
+    await act(async () => {
+      fireEvent.keyDown(zeroSlider, { key: 'ArrowRight' });
+      fireEvent.keyDown(zeroSlider, { key: 'End' });
+    });
+    expect(zeroSlider).toHaveAttribute('aria-valuenow', '0');
+    expect(zeroSlider).toHaveAttribute('aria-valuemax', '0');
+    unmountZero();
+
+    // 2. Switching seedKey (entry) while remote download is in flight must not auto-play the new entry
+    let resolveDownload!: (value: { data: Blob; error: null }) => void;
+    const downloadPromise = new Promise<{ data: Blob; error: null }>((resolve) => {
+      resolveDownload = resolve;
+    });
+
+    const entryA: JournalEntry = {
+      id: 'entry-a',
+      userId: 'user_1',
+      title: 'Entry A',
+      mood: 'happy',
+      text: 'Slow remote',
+      hasAudio: true,
+      audioLocalKey: null,
+      uploadedAudioKey: null,
+      audioStoragePath: 'user_1/entry-a.mp3',
+      audioMime: 'audio/mpeg',
+      audioDurationSec: 10,
+      createdAt: '2026-12-10T10:00:00.000Z',
+      updatedAt: '2026-12-10T10:00:00.000Z',
+      deletedAt: null,
+      syncStatus: 'synced',
+      syncError: null,
+    };
+    const entryB = await createEntry(
+      {
+        userId: 'user_1',
+        title: 'Entry B',
+        mood: 'chill',
+        text: 'Local cached',
+        audio: {
+          blob: new Blob(['entry-b'], { type: 'audio/mpeg' }),
+          mime: 'audio/mpeg',
+          durationSec: 15,
+        },
+      },
+      testDb,
+    );
+    await testDb.entries.put(entryA);
+
+    const mockSupabase = {
+      storage: {
+        from: vi.fn(() => ({
+          download: vi.fn(() => downloadPromise),
+        })),
+      },
+    } as unknown as SupabaseClient;
+
+    const playSpy = vi
+      .spyOn(HTMLMediaElement.prototype, 'play')
+      .mockResolvedValue(undefined);
+
+    const { rerender } = render(
+      <AppSessionProvider
+        database={testDb}
+        clerkAdapter={makeCloudAdapter('user_1')}
+        supabaseClientFactory={() => mockSupabase}
+      >
+        <AudioWaveformPlayer entry={entryA} />
+      </AppSessionProvider>,
+    );
+
+    await user.click(screen.getByRole('button', { name: /play voice memo/i }));
+
+    rerender(
+      <AppSessionProvider
+        database={testDb}
+        clerkAdapter={makeCloudAdapter('user_1')}
+        supabaseClientFactory={() => mockSupabase}
+      >
+        <AudioWaveformPlayer entry={entryB} />
+      </AppSessionProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('00:00 / 00:15')).toBeInTheDocument();
+    });
+
+    expect(playSpy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      resolveDownload({
+        data: new Blob(['entry-a'], { type: 'audio/mpeg' }),
+        error: null,
+      });
+      await Promise.resolve();
+    });
+    expect(playSpy).not.toHaveBeenCalled();
+  });
 });

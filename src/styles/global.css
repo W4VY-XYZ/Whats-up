@@ -149,6 +149,8 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  html,
+  body,
   .print-card,
   .print-btn,
   .print-input {

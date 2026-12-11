@@ -876,4 +876,69 @@ describe('Task 8: Studio Desk, Composer, Cadence, Filter, EntryCard & EntryModal
       expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     });
   });
+
+  it('MoodCadenceStrip applies dark espresso onTint ink on happy/confused tiles and light ink on darker tints', async () => {
+    const testDb = makeTestDb();
+    await setAppMode('device_only', null, testDb);
+
+    const today = new Date();
+    const yesterday = new Date(
+      today.getFullYear(),
+      today.getMonth(),
+      today.getDate() - 1,
+    );
+    const twoDaysAgo = new Date(
+      today.getFullYear(),
+      today.getMonth(),
+      today.getDate() - 2,
+    );
+
+    const happyEntry = await createEntry(
+      {
+        userId: null,
+        title: 'Happy Day',
+        mood: 'happy',
+        text: 'Bright tile',
+        createdAt: today.toISOString(),
+        updatedAt: today.toISOString(),
+      },
+      testDb,
+    );
+    const confusedEntry = await createEntry(
+      {
+        userId: null,
+        title: 'Confused Day',
+        mood: 'confused',
+        text: 'Warm tile',
+        createdAt: yesterday.toISOString(),
+        updatedAt: yesterday.toISOString(),
+      },
+      testDb,
+    );
+    const chillEntry = await createEntry(
+      {
+        userId: null,
+        title: 'Chill Day',
+        mood: 'chill',
+        text: 'Darker sage tile',
+        createdAt: twoDaysAgo.toISOString(),
+        updatedAt: twoDaysAgo.toISOString(),
+      },
+      testDb,
+    );
+
+    render(<MoodCadenceStrip entries={[happyEntry, confusedEntry, chillEntry]} />);
+
+    const happySlot = screen.getByLabelText(/Happy/i);
+    const confusedSlot = screen.getByLabelText(/Confused/i);
+    const chillSlot = screen.getByLabelText(/Chill/i);
+
+    const happyTile = happySlot.firstElementChild as HTMLElement;
+    const confusedTile = confusedSlot.firstElementChild as HTMLElement;
+    const chillTile = chillSlot.firstElementChild as HTMLElement;
+
+    expect(happyTile.style.color).toBe('rgb(31, 26, 23)');
+    expect(confusedTile.style.color).toBe('rgb(31, 26, 23)');
+    expect(chillTile.style.color).toBe('rgb(255, 253, 248)');
+  });
 });
