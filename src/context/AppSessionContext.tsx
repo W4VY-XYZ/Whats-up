@@ -425,10 +425,25 @@ export function AppSessionProvider({
   }, [isOnline, settings.lastSignedInUserId, settings.mode, settingsLoaded]);
 
   // Compute effective workspace & boot readiness
+  const [clerkBootTimedOut, setClerkBootTimedOut] = useState(false);
+
   const isOfflineCachedCloud =
     settings.mode === 'cloud' &&
     Boolean(settings.lastSignedInUserId) &&
-    (!isOnline || hasBootedOfflineCloud);
+    (!isOnline || hasBootedOfflineCloud || clerkBootTimedOut);
+
+  useEffect(() => {
+    if (!settingsLoaded || settings.mode !== 'cloud' || clerkAdapter.isLoaded || isOfflineCachedCloud) {
+      setClerkBootTimedOut(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setClerkBootTimedOut(true);
+    }, 3000);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [clerkAdapter.isLoaded, isOfflineCachedCloud, settings.mode, settingsLoaded]);
 
   const isBooting = !settingsLoaded
     ? true
