@@ -10,7 +10,11 @@ import {
 import './styles/tokens.css';
 import './styles/global.css';
 
-const clerkPublishableKey = import.meta.env.VITE_CLERK_PUBLISHABLE_KEY?.trim();
+const PUBLIC_CLERK_PUBLISHABLE_KEY =
+  'pk_live_Y2xlcmsud2hhdHN1cC53NHZ5Lnh5eiQ';
+const clerkPublishableKey =
+  import.meta.env.VITE_CLERK_PUBLISHABLE_KEY?.trim() ||
+  PUBLIC_CLERK_PUBLISHABLE_KEY;
 
 function Root() {
   return (
