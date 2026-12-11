@@ -1,3 +1,4 @@
+import { AuthenticateWithRedirectCallback } from '@clerk/react';
 import { AlertCircle, BookOpen, LogIn } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { AuthModal } from './components/AuthModal';
@@ -89,6 +90,28 @@ export function App() {
           >
             Opening your journal...
           </p>
+        </div>
+      </div>
+    );
+  }
+
+  const isSsoCallback =
+    typeof window !== 'undefined' &&
+    window.location.pathname === '/sso-callback' &&
+    isClerkAvailable;
+
+  if (isSsoCallback) {
+    return (
+      <div className="min-h-screen flex items-center justify-center p-6">
+        <div className="print-card px-8 py-6 rounded-sm text-center">
+          <h1 className="font-display text-3xl mb-2">What&apos;s Up?</h1>
+          <p
+            className="font-mono-meta text-xs"
+            style={{ color: 'var(--ink-muted)' }}
+          >
+            Completing sign-in...
+          </p>
+          <AuthenticateWithRedirectCallback />
         </div>
       </div>
     );

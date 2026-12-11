@@ -75,7 +75,7 @@ function ClerkAuthForm({ onClose }: { onClose: () => void }) {
     try {
       await signIn.authenticateWithRedirect({
         strategy: 'oauth_google',
-        redirectUrl: window.location.origin,
+        redirectUrl: `${window.location.origin}/sso-callback`,
         redirectUrlComplete: window.location.origin,
       });
     } catch (error) {
