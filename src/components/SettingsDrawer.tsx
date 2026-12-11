@@ -1,6 +1,7 @@
 import {
   AlertCircle,
   AlertTriangle,
+  Bell,
   Check,
   Cloud,
   Copy,
@@ -33,7 +34,15 @@ import {
   setupPinLock,
   validatePinFormat,
 } from '../lib/pinCrypto';
+import {
+  DEFAULT_NOTIFICATIONS_CONFIG,
+  pickCheckInMessage,
+  registerPeriodicCheckIn,
+  requestNotificationPermission,
+  showCheckInNotification,
+} from '../lib/notifications';
 import { updateDeviceSettings } from '../lib/settingsRepository';
+import type { NotificationSlot } from '../types/journal';
 
 export interface SettingsDrawerProps {
   isOpen: boolean;
@@ -168,6 +177,10 @@ export function SettingsDrawer({ isOpen, onClose }: SettingsDrawerProps) {
   const [generatedCode, setGeneratedCode] = useState('');
   const [copiedCode, setCopiedCode] = useState(false);
   const [pinBusy, setPinBusy] = useState(false);
+
+  const [notifBusy, setNotifBusy] = useState(false);
+  const [notifNotice, setNotifNotice] = useState<string | null>(null);
+  const [notifError, setNotifError] = useState<string | null>(null);
   const [pinError, setPinError] = useState<string | null>(null);
   const [pinNotice, setPinNotice] = useState<string | null>(null);
 
@@ -1381,6 +1394,229 @@ export function SettingsDrawer({ isOpen, onClose }: SettingsDrawerProps) {
                   }}
                 >
                   {backupNotice}
+                </p>
+              )}
+            </section>
+
+            {/* Daily Check-In Reminders */}
+            <section
+              className="rounded-sm border p-4 space-y-3"
+              style={{
+                borderColor: 'var(--rule)',
+                backgroundColor: 'var(--surface)',
+              }}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Bell
+                    className="w-4 h-4 shrink-0"
+                    style={{ color: 'var(--terracotta)' }}
+                    aria-hidden="true"
+                  />
+                  <h3 className="text-sm font-semibold" style={{ color: 'var(--ink)' }}>
+                    Daily Check-In Reminders
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  disabled={notifBusy}
+                  onClick={async () => {
+                    setNotifError(null);
+                    setNotifNotice(null);
+                    setNotifBusy(true);
+                    try {
+                      const current =
+                        settings.notificationsConfig ?? DEFAULT_NOTIFICATIONS_CONFIG;
+                      const nextEnabled = !current.enabled;
+                      if (nextEnabled) {
+                        const permission = await requestNotificationPermission();
+                        if (permission !== 'granted') {
+                          setNotifError(
+                            'Notification permission was not granted. Enable notifications in your browser settings.',
+                          );
+                          return;
+                        }
+                        await registerPeriodicCheckIn();
+                      }
+                      await updateDeviceSettings(
+                        {
+                          notificationsConfig: {
+                            ...current,
+                            enabled: nextEnabled,
+                          },
+                        },
+                        database,
+                      );
+                      await refreshSettings();
+                      setNotifNotice(
+                        nextEnabled
+                          ? 'Daily check-in reminders enabled.'
+                          : 'Daily check-in reminders paused.',
+                      );
+                    } catch {
+                      setNotifError('Could not update notification settings.');
+                    } finally {
+                      setNotifBusy(false);
+                    }
+                  }}
+                  className="font-mono-meta text-xs px-2.5 py-1 rounded-sm border cursor-pointer disabled:opacity-50"
+                  style={{
+                    borderColor: settings.notificationsConfig?.enabled
+                      ? 'var(--sage)'
+                      : 'var(--rule)',
+                    backgroundColor: settings.notificationsConfig?.enabled
+                      ? 'var(--sage-soft)'
+                      : 'transparent',
+                    color: settings.notificationsConfig?.enabled
+                      ? 'var(--sage)'
+                      : 'var(--ink)',
+                  }}
+                >
+                  {settings.notificationsConfig?.enabled ? 'Enabled' : 'Enable'}
+                </button>
+              </div>
+
+              <p className="text-xs" style={{ color: 'var(--ink-muted)' }}>
+                Warm, friend-style check-ins at your chosen times so you never miss a quick note.
+              </p>
+
+              <div className="space-y-2">
+                {(
+                  settings.notificationsConfig?.slots ??
+                  DEFAULT_NOTIFICATIONS_CONFIG.slots
+                ).map((slot: NotificationSlot) => (
+                  <div
+                    key={slot.id}
+                    className="flex items-center justify-between gap-3 rounded-sm border px-3 py-2"
+                    style={{ borderColor: 'var(--rule)' }}
+                  >
+                    <label className="flex items-center gap-2 text-xs cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={slot.enabled}
+                        disabled={notifBusy}
+                        onChange={async () => {
+                          setNotifError(null);
+                          setNotifNotice(null);
+                          const current =
+                            settings.notificationsConfig ?? DEFAULT_NOTIFICATIONS_CONFIG;
+                          const nextSlots = current.slots.map((item) =>
+                            item.id === slot.id
+                              ? { ...item, enabled: !item.enabled }
+                              : item,
+                          );
+                          await updateDeviceSettings(
+                            {
+                              notificationsConfig: {
+                                ...current,
+                                slots: nextSlots,
+                              },
+                            },
+                            database,
+                          );
+                          await refreshSettings();
+                        }}
+                      />
+                      <span style={{ color: 'var(--ink)' }}>{slot.label}</span>
+                    </label>
+                    <input
+                      type="time"
+                      value={slot.time}
+                      disabled={notifBusy || !slot.enabled}
+                      aria-label={`${slot.label} check-in time`}
+                      onChange={async (event) => {
+                        const nextTime = event.target.value;
+                        if (!nextTime) return;
+                        setNotifError(null);
+                        setNotifNotice(null);
+                        const current =
+                          settings.notificationsConfig ?? DEFAULT_NOTIFICATIONS_CONFIG;
+                        const nextSlots = current.slots.map((item) =>
+                          item.id === slot.id ? { ...item, time: nextTime } : item,
+                        );
+                        await updateDeviceSettings(
+                          {
+                            notificationsConfig: {
+                              ...current,
+                              slots: nextSlots,
+                            },
+                          },
+                          database,
+                        );
+                        await refreshSettings();
+                      }}
+                      className="font-mono-meta text-xs rounded-sm border px-2 py-1 bg-transparent disabled:opacity-50"
+                      style={{
+                        borderColor: 'var(--rule)',
+                        color: 'var(--ink)',
+                      }}
+                    />
+                  </div>
+                ))}
+              </div>
+
+              <button
+                type="button"
+                disabled={notifBusy}
+                onClick={async () => {
+                  setNotifError(null);
+                  setNotifNotice(null);
+                  setNotifBusy(true);
+                  try {
+                    const permission = await requestNotificationPermission();
+                    if (permission !== 'granted') {
+                      setNotifError(
+                        'Notification permission is required to send a test check-in.',
+                      );
+                      return;
+                    }
+                    const shown = await showCheckInNotification(
+                      "What's Up",
+                      pickCheckInMessage('afternoon'),
+                    );
+                    if (shown) {
+                      setNotifNotice('Test check-in sent.');
+                    } else {
+                      setNotifError('Could not display notification in this browser.');
+                    }
+                  } finally {
+                    setNotifBusy(false);
+                  }
+                }}
+                className="w-full font-mono-meta text-xs px-3 py-2 rounded-sm border cursor-pointer disabled:opacity-50"
+                style={{
+                  borderColor: 'var(--rule)',
+                  color: 'var(--ink)',
+                }}
+              >
+                Send Test Check-In
+              </button>
+
+              {notifError && (
+                <p
+                  role="alert"
+                  className="flex items-start gap-2 rounded-sm border px-3 py-2 text-xs"
+                  style={{
+                    borderColor: 'var(--danger)',
+                    backgroundColor: 'var(--danger-soft)',
+                    color: 'var(--danger)',
+                  }}
+                >
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                  <span>{notifError}</span>
+                </p>
+              )}
+
+              {notifNotice && (
+                <p
+                  className="font-mono-meta text-xs px-3 py-2 rounded-sm border"
+                  style={{
+                    borderColor: 'var(--sage)',
+                    backgroundColor: 'var(--sage-soft)',
+                    color: 'var(--sage)',
+                  }}
+                >
+                  {notifNotice}
                 </p>
               )}
             </section>

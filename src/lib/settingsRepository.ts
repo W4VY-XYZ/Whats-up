@@ -10,6 +10,7 @@ export const DEFAULT_DEVICE_SETTINGS: DeviceSettings = {
   lastSignedInUserId: null,
   lastSyncedAt: {},
   pinConfig: null,
+  notificationsConfig: null,
 };
 
 function cloneDefaultSettings(): DeviceSettings {

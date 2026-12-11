@@ -57,6 +57,19 @@ export interface PinConfig {
   cooldownUntil: number | null;
 }
 
+export interface NotificationSlot {
+  id: 'morning' | 'afternoon' | 'evening';
+  label: string;
+  time: string; // HH:MM (24h)
+  enabled: boolean;
+}
+
+export interface NotificationsConfig {
+  enabled: boolean;
+  slots: NotificationSlot[];
+  lastFiredBySlot: Record<string, string>;
+}
+
 export interface DeviceSettings {
   id: 'singleton';
   mode: AppMode;
@@ -64,4 +77,5 @@ export interface DeviceSettings {
   lastSignedInUserId: string | null;
   lastSyncedAt: Record<string, string>;
   pinConfig: PinConfig | null;
+  notificationsConfig?: NotificationsConfig | null;
 }

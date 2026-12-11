@@ -18,6 +18,10 @@ import {
 } from 'react';
 import { db, type WhatsUpDatabase } from '../lib/db';
 import {
+  checkAndFireDueNotifications,
+  registerPeriodicCheckIn,
+} from '../lib/notifications';
+import {
   adoptDeviceEntriesForUser,
   clearAllDeviceData,
   clearUserCloudCache,
@@ -825,6 +829,43 @@ export function AppSessionProvider({
     isUnlocked,
     settings.pinConfig?.enabled,
     settings.pinConfig?.idleTimeoutMs,
+    settingsLoaded,
+  ]);
+
+  useEffect(() => {
+    if (!settingsLoaded || !isUnlocked) {
+      return;
+    }
+
+    let cancelled = false;
+
+    const runCheck = () => {
+      if (cancelled) return;
+      void checkAndFireDueNotifications(database);
+    };
+
+    runCheck();
+    if (settings.notificationsConfig?.enabled) {
+      void registerPeriodicCheckIn();
+    }
+
+    const intervalId = window.setInterval(runCheck, 60_000);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        runCheck();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [
+    database,
+    isUnlocked,
+    settings.notificationsConfig?.enabled,
     settingsLoaded,
   ]);
 
